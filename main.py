@@ -15,7 +15,7 @@ from input_server import InputServer
 
 
 async def main() -> None:
-    desktop = VirtualDesktop(1280, 800, refresh_rate=5.0)
+    desktop = VirtualDesktop(1280, 800, refresh_rate=60.0)
     overlay = MultiCursorOverlay(desktop.bounds)
     runner = AgentRunner(desktop, overlay)
 

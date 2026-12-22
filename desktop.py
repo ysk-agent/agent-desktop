@@ -1,9 +1,11 @@
 import io
 import base64
 import ctypes
+import time
 from typing import Tuple, Optional
 import objc
 import Quartz
+from dispatch import DISPATCH_QUEUE_PRIORITY_HIGH, dispatch_get_global_queue
 from Cocoa import (
     NSView, NSWindow, NSColor, NSScreen,
     NSBorderlessWindowMask, NSBackingStoreBuffered, NSScreenSaverWindowLevel,
@@ -24,8 +26,16 @@ CGVirtualDisplaySettings = objc.lookUpClass("CGVirtualDisplaySettings")
 CGVirtualDisplay = objc.lookUpClass("CGVirtualDisplay")
 
 class VirtualDesktop:
-    def __init__(self, width: int = 1280, height: int = 800, refresh_rate: float = 5.0):
+    # refresh_rate is the display mode's rate, not the capture rate:
+    # capture pacing (e.g. 5 FPS) is the caller's job. A 5 Hz mode is
+    # not a valid display mode and applySettings silently leaves a 1x1
+    # display (verified on macos-15-intel CI, 2026-12-22).
+    def __init__(self, width: int = 1280, height: int = 800, refresh_rate: float = 60.0):
         desc = CGVirtualDisplayDescriptor.alloc().init()
+        # The descriptor queue is required by known-good implementations
+        # (Chromium's virtual_display_mac_util); without it the mode is
+        # not applied and the display stays 1x1.
+        desc.setQueue_(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0))
         desc.setName_("Agent Workspace")
         desc.setMaxPixelsWide_(width)
         desc.setMaxPixelsHigh_(height)
@@ -35,15 +45,30 @@ class VirtualDesktop:
         desc.setSerialNum_(0x0001)
 
         self.display = CGVirtualDisplay.alloc().initWithDescriptor_(desc)
+        if self.display is None:
+            raise RuntimeError("CGVirtualDisplay initWithDescriptor returned nil")
         mode = CGVirtualDisplayMode.alloc().initWithWidth_height_refreshRate_(width, height, refresh_rate)
         settings = CGVirtualDisplaySettings.alloc().init()
         settings.setModes_([mode])
         settings.setHiDPI_(0)  # 1x非HiDPI固定
-        self.display.applySettings_(settings)
+        if not self.display.applySettings_(settings):
+            raise RuntimeError(
+                f"CGVirtualDisplay applySettings failed for {width}x{height}@{refresh_rate}")
 
         self.display_id = self.display.displayID()
-        b = Quartz.CGDisplayBounds(self.display_id)
-        self.bounds = (int(b.origin.x), int(b.origin.y), int(b.size.width), int(b.size.height))
+        # Bounds can lag the settings application; poll briefly and fail
+        # loudly instead of silently running on a 1x1 display.
+        deadline = time.monotonic() + 3.0
+        while True:
+            b = Quartz.CGDisplayBounds(self.display_id)
+            self.bounds = (int(b.origin.x), int(b.origin.y),
+                           int(b.size.width), int(b.size.height))
+            if self.bounds[2:] == (width, height):
+                break
+            if time.monotonic() > deadline:
+                raise RuntimeError(
+                    f"virtual display bounds {self.bounds} != {width}x{height}")
+            time.sleep(0.1)
 
     def capture_jpeg_b64(self, quality: float = 0.65) -> str:
         """仮想ディスプレイ領域を高速JPEG Base64化"""

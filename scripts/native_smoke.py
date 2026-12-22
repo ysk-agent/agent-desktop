@@ -105,13 +105,12 @@ def main() -> int:
     holder = {}
 
     def make_display():
-        vd = VirtualDesktop(1280, 800, refresh_rate=5.0)
+        vd = VirtualDesktop(1280, 800, refresh_rate=60.0)
         holder["vd"] = vd
-        active = Quartz.CGGetActiveDisplayList(16, None, None)
+        assert vd.bounds[2:] == (1280, 800), f"bounds={vd.bounds}"
         return (f"display_id={vd.display_id} bounds={vd.bounds} "
                 f"active={Quartz.CGDisplayIsActive(vd.display_id)} "
-                f"online={Quartz.CGDisplayIsOnline(vd.display_id)} "
-                f"active_displays={active[1] if isinstance(active, tuple) else active}")
+                f"online={Quartz.CGDisplayIsOnline(vd.display_id)}")
 
     check("virtual_display", make_display)
     vd = holder.get("vd")
