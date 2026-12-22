@@ -341,14 +341,36 @@ def main() -> int:
             assert moved, "move_window_to_display never succeeded"
             moved_pid, global_pos = moved
             assert moved_pid == pid, f"moved pid {moved_pid} != {pid}"
-            time.sleep(0.5)  # settle / snap-back window (U5)
 
-            kdl = extract_ui_kdl(vd.bounds)
+            # The document window can lag the process (the first AX
+            # window may not be it), so re-issue the move while polling
+            # extraction instead of assuming one move settled it.
+            win_line = None
+            kdl = ""
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                time.sleep(0.5)  # settle / snap-back window (U5)
+                kdl = extract_ui_kdl(vd.bounds)
+                win_line = next(
+                    (line for line in kdl.splitlines()
+                     if line.startswith("win ") and f"pid={pid}" in line), None)
+                if win_line:
+                    break
+                try:
+                    move_window_to_display(
+                        "TextEdit", 100, 100, display_bounds=vd.bounds)
+                except RuntimeError:
+                    pass
             print("--- ui kdl (TextEdit moved) ---\n" + kdl
                   + "\n--------------")
-            win_line = next(
-                (line for line in kdl.splitlines()
-                 if line.startswith("win ") and f"pid={pid}" in line), None)
+            if not win_line:
+                wins = Quartz.CGWindowListCopyWindowInfo(
+                    Quartz.kCGWindowListOptionAll,
+                    Quartz.kCGNullWindowID) or []
+                print("TextEdit windows (all): " + str([
+                    {k: w.get(k) for k in ("kCGWindowName", "kCGWindowBounds",
+                                           "kCGWindowIsOnscreen")}
+                    for w in wins if w.get("kCGWindowOwnerPID") == pid]))
             assert win_line, f"TextEdit pid={pid} not in extracted KDL"
             props = dict(re.findall(r"(\w+)=(-?\d+)", win_line))
             assert "wid" in props, f"wid missing from win line: {win_line}"
