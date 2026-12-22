@@ -1,0 +1,20 @@
+name: exp-ring-buffer
+
+on:
+  push:
+    paths:
+      - "experiments/ring-buffer/**"
+      - ".github/workflows/exp-ring-buffer.yml"
+  workflow_dispatch:
+
+jobs:
+  ring-buffer-intel:
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Sync dependencies
+        run: uv sync
+      - name: Ring-buffer experiment
+        run: uv run python experiments/ring-buffer/ring_buffer.py
