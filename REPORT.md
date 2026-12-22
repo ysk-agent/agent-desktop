@@ -131,8 +131,49 @@ macOS 15 / Intel / NSButtonでは成立しませんでした。
 相性が悪い）、あるいはSkyLight系プライベートAPIの調査です。
 この選択が次の設計判断になります。
 
+## Wave 1 並列検証の結果（U1〜U8、全件完了）
+
+タスク分割は `TASKS.md`、各ユニットの詳細は
+`experiments/<unit>/RESULT.md` と `voice-input/RESULT.md` にあります。
+
+- **U1 AXPress**: プッシュボタン、チェックボックス、リンク、タブ、
+  ポップアップでカーソル不動のまま着弾（13/15）。失敗は
+  セグメンテッドコントロールと、バックグラウンド分離条件の未証明。
+- **U2 対象指定投稿（最大の発見）**: 素の `CGEventPostToPid` は失敗するが、
+  イベントにウィンドウ宛先を刻む（整数フィールド40=pid、51=window id、
+  58=1、91/92=window id、`CGEventSetWindowLocation`）と、公開APIの
+  `CGEventPostToPid` でもカーソル不動で着弾。不足していたのは
+  トランスポートではなくウィンドウアドレッシング。フィールド意味は
+  未文書化で、Chromium/Electronへの到達は未検証。
+- **U3 HIDタップ**: ワープなしでも10/10着弾。タイトワープ版は
+  投稿中央値1.772ms、着弾中央値5.097ms、復元誤差0。ただし
+  down/up間に別クリックが割り込むと両方外れるため直列化必須。
+- **U4 キーボード**: `CGEventPostToPid` で日本語・Return含め、
+  非アクティブでも正確に到達。`Actions.type` は現行のままでよい。
+- **U5 実アプリ配置**: AXの `kAXPositionAttribute` 設定でTextEditが
+  仮想ディスプレイ上の指定位置へ正確に移動し、AX抽出・キャプチャにも
+  反映。配置ヘルパーは素直に作れる。
+- **U6 性能**: キャプチャ中央値約42–46ms、抽出2.93〜62.36ms、
+  プリフィル準備は逐次87.23ms／並行54.67msで、約15msの前提は
+  Intel CIでは不成立。持続キャプチャ31.4 FPS。低品質JPEGは
+  遅延ほぼ不変でサイズだけ減る。
+- **U7 音声生産者**: Silero VAD＋Moonshine Tiny ja（47.9MB）で、
+  日本語WAV 8.162秒を311–363msでデコード（RTF約0.04–0.05）、
+  transcript完全一致。`voice_start` はonsetから約0.3秒遅延
+  （`min_speech_duration` 調整で改善余地）。短い命令文の精度は未測定。
+- **U8 Ember**: `bridge.py` は現行のままでは動かない。base URLは
+  `https://opencode.ai/inference/openai/v1` が正しく、モデル
+  `muse-ember-1.1` は実在（有料、画像入力対応）。prefillの
+  `max_tokens=5` と `x-opencode-session` ヘッダ欠落も要修正。
+  実キーでの呼び出しは未実施。
+
+Wave 2のクリック経路は「AXPress（標準コントロール）＋刻印付き
+`CGEventPostToPid`（汎用）＋HID（最終手段、直列化必須）」の三段構えが
+実測に裏付けられました。
+
 ## 未決・残件
 
-- 音声入力生産者の選択（sherpa-onnx Moonshine Tiny ja／Freefallアダプタ／その他）
-- クリック経路の選択（AXPress／HIDタップ＋ワープ／SkyLight調査）。上記参照
-- `OPENCODE_API_KEY` を使ったEmber実接続の確認（未実施）
+- Wave 2統合の実行可否（クリック三段構え、配置ヘルパー、音声マイク層、
+  Ember base URL修正＋実接続）
+- 刻印付き投稿のChromium/Electron到達、AXPressのバックグラウンド分離条件
+- 短い命令文での音声認識精度（20件程度の評価を推奨）
