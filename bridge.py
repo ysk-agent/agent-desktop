@@ -1,3 +1,4 @@
+import base64
 import os
 import time
 import uuid
@@ -50,11 +51,10 @@ class AgentRunner:
         if self.prefill_task and not self.prefill_task.done():
             self.prefill_task.cancel()
 
-        # 2. 最新スクショとUI KDLを並列取得（約15ms）
-        img_b64, ui_kdl = await asyncio.gather(
-            asyncio.to_thread(self.desktop.capture_jpeg_b64),
-            asyncio.to_thread(extract_ui_kdl, self.desktop.bounds)
-        )
+        # 2. 最新スクショとUI KDLを取得。リングバッファ稼働中は
+        # スライス（中央値0.024ms、experiments/ring-buffer）で、
+        # 空/停止中はオンデマンド並列取得へフォールバック。
+        img_b64, ui_kdl = await self._screen_for_prefill()
         self.actions.update_window_map(ui_kdl)
 
         # 3. Turn 1: 画像 + UI KDL + MD/logs を送りつけて "ok" でKVキャッシュを温める
@@ -69,6 +69,23 @@ class AgentRunner:
             }
         ]
         self.prefill_task = asyncio.create_task(self._run_prefill())
+
+    async def _screen_for_prefill(self):
+        """(img_b64, ui_kdl) for prefill. Ring slice when the ring
+        is running and populated (latest stable frame + latest AX);
+        otherwise on-demand capture+extract in parallel. Message
+        construction downstream is identical either way."""
+        ring = getattr(self.desktop, "ring", None)
+        if ring is not None and ring.running:
+            frame = ring.latest_stable_frame()
+            ax = ring.latest_ax_kdl()
+            if frame is not None and ax is not None:
+                img_b64 = base64.b64encode(frame[0]).decode("ascii")
+                return img_b64, ax[0]
+        return await asyncio.gather(
+            asyncio.to_thread(self.desktop.capture_jpeg_b64),
+            asyncio.to_thread(extract_ui_kdl, self.desktop.bounds)
+        )
 
     async def _run_prefill(self):
         res = await client.chat.completions.create(

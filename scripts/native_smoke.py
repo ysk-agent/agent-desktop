@@ -173,6 +173,40 @@ def main() -> int:
 
     check("extract_ui_kdl", extract)
 
+    def ring_buffer():
+        # Start the ring, let it populate, slice, stop cleanly.
+        # Ages must be bounded well under the 5 s ring window;
+        # observer may legitimately be inactive if no app windows
+        # are on the display yet, so it is reported, not asserted.
+        ring = vd.start_ring(fps=15.0, ax_interval=0.2)
+        try:
+            deadline = time.monotonic() + 5.0
+            frame = ax = None
+            while time.monotonic() < deadline:
+                frame = ring.latest_stable_frame()
+                ax = ring.latest_ax_kdl()
+                if frame and ax and ring.stats()["frames"] >= 3:
+                    break
+                time.sleep(0.1)
+            assert frame and frame[0][:2] == b"\xff\xd8", "no ring frame"
+            assert ax and ax[0], "no ring AX KDL"
+            assert frame[2] < 2000, f"frame age {frame[2]:.0f}ms"
+            assert ax[2] < 2000, f"ax age {ax[2]:.0f}ms"
+            stats = ring.stats()
+            detail = (f"frames={stats['frames']} "
+                      f"frame_bytes={stats['frame_bytes']} "
+                      f"frame_age_ms={frame[2]:.1f} "
+                      f"ax_snapshots={stats['ax_snapshots']} "
+                      f"ax_age_ms={ax[2]:.1f} "
+                      f"observer_active={stats['observer_active']} "
+                      f"observer_error={stats['observer_error']}")
+        finally:
+            vd.stop_ring()
+        assert not ring.running, "ring threads leaked after stop"
+        return detail + " stopped_cleanly=True"
+
+    check("ring_buffer", ring_buffer)
+
     def end_to_end():
         vx, vy, vw, vh = vd.bounds
         # Window at local (100, 100), 400x300; button centre at local (300, 250).

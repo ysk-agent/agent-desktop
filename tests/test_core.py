@@ -489,6 +489,115 @@ class TestDesktopHelpers(unittest.TestCase):
         with self.assertRaises(RuntimeError):  # no display known
             module.move_window_to_display(4242, 0, 0)
 
+class TestRingBuffer(unittest.TestCase):
+    """Ring logic via the real desktop.py under stubbed macOS
+    modules, with injected capture/extract/clock."""
+
+    def make_ring(self, **kw):
+        module, _ = TestDesktopHelpers().load_desktop({}, [])
+        self.now = [1000.0]
+        kw.setdefault("clock", lambda: self.now[0])
+        kw.setdefault("observer_runner",
+                      lambda stop, notify, pids, set_active: stop.wait(5) or False)
+        ring = module.RingBuffer(
+            capture_fn=lambda: b"\xff\xd8frame",
+            extract_fn=lambda: UI_KDL, **kw)
+        return ring
+
+    def test_eviction_and_slice_age(self):
+        ring = self.make_ring(seconds=5.0)
+        ring.push_frame(b"old", t=994.0)
+        ring.push_frame(b"new", t=999.5)
+        ring.push_ax("kdl-old", t=994.0)
+        ring.push_ax(UI_KDL, t=999.8)
+        data, ts, age_ms = ring.latest_frame()
+        self.assertEqual((data, ts), (b"new", 999.5))
+        self.assertAlmostEqual(age_ms, 500.0)
+        data, ts, age_ms = ring.latest_ax_kdl()
+        self.assertEqual(data, UI_KDL)
+        self.assertAlmostEqual(age_ms, 200.0)
+        # Pushing at t=1000 evicts everything older than 995.
+        ring.push_frame(b"newest", t=1000.0)
+        self.assertEqual(ring.stats()["frames"], 2)
+        self.assertEqual(ring._pids_on_display(), [4242])
+
+    def test_stable_frame_selection(self):
+        ring = self.make_ring()
+        self.assertIsNone(ring.latest_stable_frame())
+        ring.push_frame(b"A", t=999.0)
+        self.assertEqual(ring.latest_stable_frame()[0], b"A")  # fallback
+        ring.push_frame(b"B", t=999.2)
+        ring.push_frame(b"B", t=999.4)  # settled pair
+        ring.push_frame(b"C", t=999.6)  # change in flight
+        self.assertEqual(ring.latest_frame()[0], b"C")
+        self.assertEqual(ring.latest_stable_frame()[0], b"B")
+
+    def test_start_stop_no_leaked_threads(self):
+        import threading
+        ring = self.make_ring(fps=50.0, ax_interval=0.02)
+        ring.start()
+        try:
+            deadline = __import__("time").monotonic() + 2.0
+            while ring.latest_frame() is None or ring.latest_ax_kdl() is None:
+                self.assertLess(__import__("time").monotonic(), deadline)
+                __import__("time").sleep(0.01)
+            self.assertTrue(ring.running)
+        finally:
+            ring.stop()
+        self.assertFalse(ring.running)
+        leaked = [t.name for t in threading.enumerate()
+                  if t.name.startswith("ring-") and t.is_alive()]
+        self.assertEqual(leaked, [])
+
+    def test_observer_failure_degrades_to_polling(self):
+        def boom(stop, notify, pids, set_active):
+            raise RuntimeError("no AXObserver here")
+        ring = self.make_ring(fps=50.0, ax_interval=0.02,
+                              observer_runner=boom)
+        ring.start()
+        try:
+            import time
+            deadline = time.monotonic() + 2.0
+            while ring.latest_ax_kdl() is None:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+            self.assertFalse(ring.observer_active)
+            self.assertIn("no AXObserver here", ring.observer_error)
+        finally:
+            ring.stop()
+
+    def test_observer_notification_wakes_ax_refresh(self):
+        # Long poll interval: only the observer notify can produce a
+        # second snapshot quickly.
+        snapshots = []
+
+        def extract():
+            snapshots.append(1)
+            return UI_KDL
+
+        def runner(stop, notify, pids, set_active):
+            set_active(True)
+            stop.wait(0.3)
+            notify()
+            stop.wait(5)
+            return True
+
+        module, _ = TestDesktopHelpers().load_desktop({}, [])
+        ring = module.RingBuffer(
+            capture_fn=lambda: b"\xff\xd8f", extract_fn=extract,
+            fps=5.0, ax_interval=60.0, observer_runner=runner)
+        ring.start()
+        try:
+            import time
+            deadline = time.monotonic() + 2.0
+            while len(snapshots) < 2:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+            self.assertTrue(ring.observer_active)
+        finally:
+            ring.stop()
+
+
 class TestInputServer(unittest.IsolatedAsyncioTestCase):
     async def test_events_and_barge_in_not_queued(self):
         events = []
@@ -517,8 +626,13 @@ class TestInputServer(unittest.IsolatedAsyncioTestCase):
 
 class FakeDesktop:
     bounds = (100, 50, 1280, 800)
+    ring = None
+
+    def __init__(self):
+        self.captures = 0
 
     def capture_jpeg_b64(self, quality=0.65):
+        self.captures += 1
         return "Zm9v"
 
 
@@ -658,6 +772,46 @@ class TestBridge(unittest.IsolatedAsyncioTestCase):
             self.assertRegex(runner.session_id, r"^ses_[0-9a-f]{32}$")
             session_ids.append(runner.session_id)
         self.assertNotEqual(session_ids[0], session_ids[1])
+
+    async def test_prefill_slices_ring_when_running(self):
+        import base64 as b64mod
+        desktop = FakeDesktop()
+        desktop.ring = types.SimpleNamespace(
+            running=True,
+            latest_stable_frame=lambda: (b"\xff\xd8ringframe", 1.0, 12.0),
+            latest_ax_kdl=lambda: (UI_KDL, 1.0, 30.0))
+        runner = bridge.AgentRunner(desktop, FakeOverlay())
+        bridge.client = FakeClient([FakeStream([])])
+        await runner.on_voice_start()
+        await runner.prefill_task
+        # No on-demand capture; image is the ring frame, KDL the ring AX.
+        self.assertEqual(desktop.captures, 0)
+        content = runner.messages[1]["content"]
+        self.assertEqual(
+            content[0]["image_url"]["url"],
+            "data:image/jpeg;base64,"
+            + b64mod.b64encode(b"\xff\xd8ringframe").decode())
+        self.assertIn('btn "OK"', content[1]["text"])
+
+    async def test_prefill_falls_back_when_ring_empty_or_stopped(self):
+        for ring in (None,
+                     types.SimpleNamespace(
+                         running=False,
+                         latest_stable_frame=lambda: (b"x", 1.0, 1.0),
+                         latest_ax_kdl=lambda: (UI_KDL, 1.0, 1.0)),
+                     types.SimpleNamespace(
+                         running=True,
+                         latest_stable_frame=lambda: None,
+                         latest_ax_kdl=lambda: None)):
+            desktop = FakeDesktop()
+            desktop.ring = ring
+            runner = bridge.AgentRunner(desktop, FakeOverlay())
+            bridge.client = FakeClient([FakeStream([])])
+            await runner.on_voice_start()
+            await runner.prefill_task
+            self.assertEqual(desktop.captures, 1)
+            self.assertIn("Zm9v", runner.messages[1]["content"][0]
+                          ["image_url"]["url"])
 
     async def test_barge_in_cancels_and_logs_interrupt(self):
         bridge.client = FakeClient([FakeStream(["click 100 200"], hang=True),
