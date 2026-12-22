@@ -1,19 +1,23 @@
 <!doctype html>
 <html>
-<head><meta charset="utf-8"><title>c=0 v=</title></head>
+<head><meta charset="utf-8"><title>c=0 d=0 u=0 m=0 v=</title></head>
 <body style="margin:0;font-family:sans-serif">
 <button id="btn" style="position:absolute;left:20px;top:20px;width:760px;height:260px;font-size:48px">PressMe</button>
 <input id="inp" autofocus style="position:absolute;left:20px;top:320px;width:760px;height:60px;font-size:32px">
-<div id="state" style="position:absolute;left:20px;top:420px;font-size:32px">c=0 v=</div>
+<div id="state" style="position:absolute;left:20px;top:420px;font-size:32px"></div>
 <script>
-let c = 0;
+let c = 0, d = 0, u = 0, m = 0;
 const inp = document.getElementById('inp');
+const btn = document.getElementById('btn');
 function render() {
-  const s = 'c=' + c + ' v=' + inp.value;
+  const s = 'c=' + c + ' d=' + d + ' u=' + u + ' m=' + m + ' v=' + inp.value;
   document.title = s;
   document.getElementById('state').textContent = s;
 }
-document.getElementById('btn').addEventListener('click', () => { c += 1; render(); });
+btn.addEventListener('click', () => { c += 1; render(); });
+btn.addEventListener('mousedown', () => { d += 1; render(); });
+btn.addEventListener('mouseup', () => { u += 1; render(); });
+btn.addEventListener('mousemove', () => { m += 1; render(); });
 inp.addEventListener('input', render);
 render();
 </script>

@@ -25,7 +25,7 @@ jobs:
         id: electron
         continue-on-error: true
         working-directory: experiments/chromium-click/electron-app
-        run: pnpm install --ignore-workspace
+        run: pnpm install
       - name: Chromium/Electron click experiment
         run: |
           ELECTRON_BIN=""

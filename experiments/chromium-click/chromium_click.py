@@ -52,14 +52,24 @@ def find_chromium():
     return None
 
 
+STATE_RE = re.compile(r"c=(\d+) d=(\d+) u=(\d+) m=(\d+) v=([^\"]*)")
+
+
+def _state_from_title(title):
+    m = STATE_RE.search(title or "")
+    if not m:
+        return None
+    # Chrome appends " - Google Chrome..." to the AX window title.
+    return {"c": int(m.group(1)), "d": int(m.group(2)),
+            "u": int(m.group(3)), "m": int(m.group(4)),
+            "v": m.group(5).split(" - ")[0].strip()}
+
+
 def parse_state(kdl, pid):
-    """(count, value) from the win title of pid, or None."""
+    """State dict from the win title of pid, or None."""
     for line in kdl.splitlines():
         if line.startswith("win ") and f"pid={pid}" in line:
-            m = re.search(r'"c=(\d+) v=([^"]*)"', line)
-            if m:
-                # Chrome appends " - Google Chrome" to the AX window title.
-                return int(m.group(1)), m.group(2).split(" - ")[0].strip()
+            return _state_from_title(line)
     return None
 
 
@@ -96,9 +106,9 @@ def cdp_state(port):
         import httpx
         r = httpx.get(f"http://127.0.0.1:{port}/json/list", timeout=2.0)
         for entry in r.json():
-            m = re.match(r"c=(\d+) v=(.*)", entry.get("title", ""))
-            if m:
-                return int(m.group(1)), m.group(2).strip()
+            state = _state_from_title(entry.get("title", ""))
+            if state:
+                return state
     except Exception:  # noqa: BLE001 - diagnostic only
         return None
     return None
@@ -189,9 +199,8 @@ def wait_state(vd, pid, want_count=None, want_value=None, timeout=3.0,
         state = cdp or ax
         for cand in (ax, cdp):
             if cand is not None:
-                c, v = cand
-                if (want_count is None or c >= want_count) and \
-                   (want_value is None or v == want_value):
+                if (want_count is None or cand["c"] >= want_count) and \
+                   (want_value is None or cand["v"] == want_value):
                     return cand, (time.monotonic() - t0) * 1000
         time.sleep(0.05)
     return state, (time.monotonic() - t0) * 1000
@@ -247,7 +256,7 @@ async def run_routes(vd, target, kdl):
 
     state, _ = wait_state(vd, pid, timeout=5.0, cdp_port=target.cdp_port)
     result["initial_state"] = state
-    count = state[0] if state else 0
+    count = state["c"] if state else 0
 
     # --- keyboard: focus input via HID click (setup), then type ---
     a = fresh_actions(strip_wid=True, force_hid=True)
@@ -258,7 +267,7 @@ async def run_routes(vd, target, kdl):
     await a.type("abc123")
     state, lat = wait_state(vd, pid, want_value="abc123", timeout=3.0, cdp_port=target.cdp_port)
     result["keyboard"] = {
-        "ok": bool(state and state[1] == "abc123"),
+        "ok": bool(state and state["v"] == "abc123"),
         "state": state, "latency_ms": round(lat, 1),
         "frontmost_before_type": front_before,
         "browser_frontmost": front_before == pid,
@@ -268,10 +277,75 @@ async def run_routes(vd, target, kdl):
     # Deactivate the browser so tier 1/2 background delivery is what
     # is measured: activate Finder, record frontmost.
     subprocess.run(["open", "-a", "Finder"], capture_output=True, timeout=15)
+    try:
+        from Cocoa import NSRunningApplication
+        for running in NSRunningApplication.runningApplicationsWithBundleIdentifier_(
+                "com.apple.finder"):
+            running.activateWithOptions_(1 << 1)  # NSApplicationActivateIgnoringOtherApps
+    except Exception:  # noqa: BLE001
+        pass
     time.sleep(1.0)
     result["frontmost_after_finder"] = frontmost_pid()
     result["browser_frontmost_after_finder"] = \
         result["frontmost_after_finder"] == pid
+
+    # --- diagnostics: direct AXPress on the tree element, and a
+    # slow HID sequence (150ms gaps) -- separates "route does not
+    # reach Chromium" from "coordinates/page not responding".
+    diag = {}
+    try:
+        import ApplicationServices as AS
+        app_ref = AS.AXUIElementCreateApplication(pid)
+        stack = [app_ref]
+        seen = 0
+        press_result = "element not found"
+        while stack and seen < 400:
+            el = stack.pop()
+            seen += 1
+            err, title = AS.AXUIElementCopyAttributeValue(el, "AXTitle", None)
+            err_r, role = AS.AXUIElementCopyAttributeValue(el, "AXRole", None)
+            if str(title) == "PressMe" and str(role) == "AXButton":
+                err_a, names = AS.AXUIElementCopyActionNames(el, None)
+                press_result = {
+                    "actions": [str(n) for n in (names or [])],
+                    "perform_err": int(AS.AXUIElementPerformAction(el, "AXPress")),
+                }
+                break
+            err_c, children = AS.AXUIElementCopyAttributeValue(
+                el, "AXChildren", None)
+            if err_c == 0 and children:
+                stack.extend(list(children))
+        diag["direct_axpress"] = press_result
+        diag["ax_elements_walked"] = seen
+    except Exception as e:  # noqa: BLE001
+        diag["direct_axpress"] = f"{type(e).__name__}: {e}"
+    state, _ = wait_state(vd, pid, want_count=count + 1, timeout=2.0,
+                          cdp_port=target.cdp_port)
+    diag["direct_axpress_landed"] = bool(state and state["c"] >= count + 1)
+    if diag["direct_axpress_landed"]:
+        count = state["c"]
+    diag["state_after_axpress"] = state
+
+    gx, gy = vd.bounds[0] + btn_xy[0], vd.bounds[1] + btn_xy[1]
+    orig = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
+    Quartz.CGWarpMouseCursorPosition(Quartz.CGPointMake(gx, gy))
+    time.sleep(0.2)
+    for kind in (Quartz.kCGEventMouseMoved, Quartz.kCGEventLeftMouseDown,
+                 Quartz.kCGEventLeftMouseUp):
+        ev = Quartz.CGEventCreateMouseEvent(
+            None, kind, Quartz.CGPointMake(gx, gy), Quartz.kCGMouseButtonLeft)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+        time.sleep(0.15)
+    Quartz.CGWarpMouseCursorPosition(orig)
+    state, _ = wait_state(vd, pid, want_count=count + 1, timeout=2.0,
+                          cdp_port=target.cdp_port)
+    diag["slow_hid_landed"] = bool(state and state["c"] >= count + 1)
+    if diag["slow_hid_landed"]:
+        count = state["c"]
+    diag["state_after_slow_hid"] = state
+    diag["capture_jpeg_bytes"] = len(vd.capture_jpeg_bytes())
+    result["diagnostics"] = diag
+    print(f"[{target.label}] diagnostics: {diag}", flush=True)
 
     tiers = [
         ("tier1_stamped", {}),
@@ -291,9 +365,9 @@ async def run_routes(vd, target, kdl):
             await a.click(*btn_xy)
             click_ms = (time.monotonic() - t0) * 1000
             state, lat = wait_state(vd, pid, want_count=count + 1, timeout=2.5, cdp_port=target.cdp_port)
-            landed = bool(state and state[0] >= count + 1)
+            landed = bool(state and state["c"] >= count + 1)
             if landed:
-                count = state[0]
+                count = state["c"]
             runs.append({
                 "landed": landed, "route": a.last_click_route,
                 "click_ms": round(click_ms, 1),
