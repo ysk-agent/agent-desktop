@@ -68,8 +68,9 @@ def list_japanese_voices() -> tuple[list[str], list[str]]:
     lines = [ln.rstrip() for ln in out.splitlines() if ln.strip()]
     ja = []
     for ln in lines:
-        # Format: "Kyoko               ja_JP    # こんにちは、私の名前はKyokoです。"
-        m = re.match(r"^(.+?)\s{2,}(\S+)\s+#", ln)
+        # Formats: "Kyoko               ja_JP    # ..." and
+        # "Eddy (Japanese (Japan)) ja_JP    # ..."
+        m = re.match(r"^(.+?)\s+(ja_\S+)\s+#", ln)
         if m and m.group(2).startswith("ja"):
             ja.append(m.group(1).strip())
     return lines, ja
@@ -405,6 +406,10 @@ def main() -> int:
     # --- Synthetic environment-noise conditions (approximations) ---
     babble_tracks = make_babble_tracks(ordered, audio_dir)
     profiles = {
+        # Silence-padded control: same 1 s lead/tail padding as noise
+        # runs but no noise, isolating padding/context effects from
+        # noise effects (clean unpadded files truncate decode padding).
+        "silence_pad": (lambda n, rng: np.zeros(n), None),
         "pink": (lambda n, rng: noise_pink(n, rng), None),  # all samples
         "rumble_hum": (lambda n, rng: noise_rumble_hum(n, rng),
                        NOISE_SUBSET_IDS),
@@ -417,7 +422,8 @@ def main() -> int:
     for profile, (gen, subset_ids) in profiles.items():
         chosen = [s for s in samples
                   if subset_ids is None or s["id"] in subset_ids]
-        for snr_db in NOISE_SNRS_DB:
+        for snr_db in ([None] if profile == "silence_pad"
+                       else NOISE_SNRS_DB):
             rows = []
             for s in chosen:
                 wav = audio_dir / f"{primary}-{SECONDARY_RATE}-{s['id']}.wav"
@@ -425,7 +431,8 @@ def main() -> int:
                 rng = np.random.default_rng(
                     zlib.crc32(f"{profile}:{s['id']}".encode()))
                 total = len(speech) + 2 * int(NOISE_PAD_S * SR)
-                mix = mix_at_snr(speech, gen(total, rng), snr_db)
+                mix = mix_at_snr(speech, gen(total, rng),
+                                 snr_db if snr_db is not None else 0)
                 r = run_samples(recognizer, mix,
                                 speech_offset_s=NOISE_PAD_S,
                                 duration_s=len(mix) / SR)
