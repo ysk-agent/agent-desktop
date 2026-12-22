@@ -581,11 +581,16 @@ def main() -> int:
         notes = []  # (t, notification, element_repr)
         result = {"registered": [], "errors": {}}
 
+        create = getattr(AS, "AXObserverCreate", None)
+
+        # C function-pointer callbacks need a PyObjC closure with the
+        # signature registered against the creating function.
+        import objc
+
+        @objc.callbackFor(create)
         def cb(observer, element, notification, refcon):
             notes.append((time.monotonic(), str(notification),
                           repr(element)[:80]))
-
-        create = getattr(AS, "AXObserverCreate", None)
         add = getattr(AS, "AXObserverAddNotification", None)
         get_src = getattr(AS, "AXObserverGetRunLoopSource", None)
         result["api_exposed"] = {"create": create is not None,
