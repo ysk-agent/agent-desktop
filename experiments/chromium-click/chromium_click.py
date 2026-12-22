@@ -1,0 +1,367 @@
+"""Chromium/Electron delivery test for the three-tier click.
+
+Tier 1 window-stamped CGEventPostToPid is proven on a native AppKit
+target; this measures whether it reaches Chromium (and Electron, if
+its binary is provided), plus AXPress (tier 2), HID tap (tier 3) and
+keyboard post-to-pid. A route failing is a measured result, not a
+setup failure: exit code is non-zero only if no browser window can be
+placed on the virtual display at all.
+
+State readback: the test page encodes `c=<clicks> v=<input>` in
+document.title, which extract_ui_kdl surfaces as the win title, so
+landing is verified through the same AX path the agent uses.
+"""
+
+import argparse
+import asyncio
+import glob
+import json
+import os
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
+
+HERE = Path(__file__).resolve().parent
+PAGE = HERE / "page.html"
+N = 5
+
+
+def find_chromium():
+    env = os.environ.get("CHROMIUM_BIN")
+    if env and Path(env).exists():
+        return env
+    pats = [
+        str(Path.home() / "Library/Caches/ms-playwright/chromium-*/**/Chromium"),
+        str(Path.home() / "Library/Caches/ms-playwright/chromium-*/**/chrome"),
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    ]
+    for pat in pats:
+        for hit in sorted(glob.glob(pat, recursive=True)):
+            if os.access(hit, os.X_OK) and Path(hit).is_file():
+                return hit
+    return None
+
+
+def parse_state(kdl, pid):
+    """(count, value) from the win title of pid, or None."""
+    for line in kdl.splitlines():
+        if line.startswith("win ") and f"pid={pid}" in line:
+            m = re.search(r'"c=(\d+) v=([^"]*)"', line)
+            if m:
+                return int(m.group(1)), m.group(2)
+    return None
+
+
+def find_element(kdl, role, label_part):
+    for line in kdl.splitlines():
+        s = line.strip()
+        if s.startswith(role + " ") and label_part in s:
+            m = re.search(r"x=(-?\d+) y=(-?\d+)", s)
+            if m:
+                return int(m.group(1)), int(m.group(2))
+    return None
+
+
+class Target:
+    def __init__(self, vd, label):
+        self.vd = vd
+        self.label = label
+        self.proc = None
+        self.pid = None
+        self.tmp = tempfile.mkdtemp(prefix=f"chromium-click-{label}-")
+
+    def launch_chromium(self, binary, force_ax):
+        vx, vy, _, _ = self.vd.bounds
+        args = [
+            binary,
+            f"--user-data-dir={self.tmp}/profile",
+            "--no-first-run", "--no-default-browser-check",
+            "--disable-extensions", "--disable-background-networking",
+            "--window-size=900,650",
+            f"--window-position={vx + 50},{vy + 50}",
+        ]
+        if force_ax:
+            args.append("--force-renderer-accessibility")
+        args.append(PAGE.as_uri())
+        self.proc = subprocess.Popen(
+            args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.pid = self.proc.pid
+
+    def launch_electron(self, binary):
+        vx, vy, _, _ = self.vd.bounds
+        env = dict(os.environ, WIN_X=str(vx + 50), WIN_Y=str(vy + 50))
+        self.proc = subprocess.Popen(
+            [binary, str(HERE / "electron-app"), "--no-sandbox"],
+            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.pid = self.proc.pid
+
+    def stop(self):
+        if self.proc:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+            self.proc = None
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+def wait_window(vd, pid, timeout=30.0):
+    """Poll extraction until pid's window is on the display; return KDL."""
+    from desktop import extract_ui_kdl, move_window_to_display
+    deadline = time.monotonic() + timeout
+    moved = False
+    kdl = ""
+    while time.monotonic() < deadline:
+        kdl = extract_ui_kdl(vd.bounds)
+        for line in kdl.splitlines():
+            if line.startswith("win ") and f"pid={pid}" in line:
+                return kdl
+        if not moved:
+            try:
+                move_window_to_display(pid, 50, 50, display_bounds=vd.bounds)
+                moved = True
+            except Exception as e:  # noqa: BLE001 - window may lag process
+                print(f"  move retry: {e}", flush=True)
+        time.sleep(0.5)
+    print("--- last kdl ---\n" + kdl + "\n----------------", flush=True)
+    return None
+
+
+def wait_state(vd, pid, want_count=None, want_value=None, timeout=3.0):
+    from desktop import extract_ui_kdl
+    t0 = time.monotonic()
+    deadline = t0 + timeout
+    state = None
+    while time.monotonic() < deadline:
+        state = parse_state(extract_ui_kdl(vd.bounds), pid)
+        if state is not None:
+            c, v = state
+            if (want_count is None or c >= want_count) and \
+               (want_value is None or v == want_value):
+                return state, (time.monotonic() - t0) * 1000
+        time.sleep(0.05)
+    return state, (time.monotonic() - t0) * 1000
+
+
+def cursor_pos():
+    import Quartz
+    loc = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
+    return (round(loc.x, 1), round(loc.y, 1))
+
+
+def frontmost_pid():
+    from Cocoa import NSWorkspace
+    app = NSWorkspace.sharedWorkspace().frontmostApplication()
+    return int(app.processIdentifier()) if app else None
+
+
+async def run_routes(vd, target, kdl):
+    """Keyboard + three click tiers, n=N each. Returns result dict."""
+    import Quartz
+    from actions import Actions
+    from desktop import extract_ui_kdl
+
+    pid = target.pid
+    btn = find_element(kdl, "btn", "PressMe")
+    inp = find_element(kdl, "input", "")
+    win = None
+    for line in kdl.splitlines():
+        if line.startswith("win ") and f"pid={pid}" in line:
+            m = re.search(r"x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)", line)
+            wid = re.search(r"wid=(\d+)", line)
+            win = {"x": int(m.group(1)), "y": int(m.group(2)),
+                   "w": int(m.group(3)), "h": int(m.group(4)),
+                   "wid": int(wid.group(1)) if wid else None,
+                   "line": line.strip()}
+    print(f"[{target.label}] win={win} btn_ax={btn} input_ax={inp}", flush=True)
+    print("--- ui kdl ---\n" + kdl + "\n--------------", flush=True)
+    # Fallback coordinates: the button is 760x260 at viewport (20,20),
+    # input at (20,320); browser chrome adds roughly 80-120px on top.
+    btn_xy = btn or (win["x"] + 200, win["y"] + 230)
+    inp_xy = inp or (win["x"] + 200, win["y"] + 450)
+    result = {"win": win, "btn_xy": btn_xy, "input_xy": inp_xy,
+              "btn_from_ax": btn is not None, "input_from_ax": inp is not None}
+
+    def fresh_actions(strip_wid=False, force_hid=False):
+        a = Actions(vd.bounds)
+        a.update_window_map(extract_ui_kdl(vd.bounds))
+        if strip_wid:
+            a.window_rects = [(*e[:5], None) for e in a.window_rects]
+        if force_hid:
+            a._try_ax_press = lambda *args: False
+        return a
+
+    state, _ = wait_state(vd, pid, timeout=5.0)
+    result["initial_state"] = state
+    count = state[0] if state else 0
+
+    # --- keyboard: focus input via HID click (setup), then type ---
+    a = fresh_actions(strip_wid=True, force_hid=True)
+    await a.click(*inp_xy)
+    time.sleep(0.5)
+    a.last_pid = pid
+    front_before = frontmost_pid()
+    await a.type("abc123")
+    state, lat = wait_state(vd, pid, want_value="abc123", timeout=3.0)
+    result["keyboard"] = {
+        "ok": bool(state and state[1] == "abc123"),
+        "state": state, "latency_ms": round(lat, 1),
+        "frontmost_before_type": front_before,
+        "browser_frontmost": front_before == pid,
+    }
+    print(f"[{target.label}] keyboard: {result['keyboard']}", flush=True)
+
+    # Deactivate the browser so tier 1/2 background delivery is what
+    # is measured: activate Finder, record frontmost.
+    subprocess.run(["open", "-a", "Finder"], capture_output=True, timeout=15)
+    time.sleep(1.0)
+    result["frontmost_after_finder"] = frontmost_pid()
+    result["browser_frontmost_after_finder"] = \
+        result["frontmost_after_finder"] == pid
+
+    tiers = [
+        ("tier1_stamped", {}),
+        ("tier2_axpress", {"strip_wid": True}),
+        ("tier3_hid", {"strip_wid": True, "force_hid": True}),
+    ]
+    for name, kw in tiers:
+        runs = []
+        for i in range(N):
+            # Park the cursor far from the button; tier 1/2 must not move it.
+            Quartz.CGWarpMouseCursorPosition(Quartz.CGPointMake(10, 10))
+            time.sleep(0.1)
+            cur_before = cursor_pos()
+            front_before = frontmost_pid()
+            a = fresh_actions(**kw)
+            t0 = time.monotonic()
+            await a.click(*btn_xy)
+            click_ms = (time.monotonic() - t0) * 1000
+            state, lat = wait_state(vd, pid, want_count=count + 1, timeout=2.5)
+            landed = bool(state and state[0] >= count + 1)
+            if landed:
+                count = state[0]
+            runs.append({
+                "landed": landed, "route": a.last_click_route,
+                "click_ms": round(click_ms, 1),
+                "observe_ms": round(lat, 1),
+                "cursor_before": cur_before, "cursor_after": cursor_pos(),
+                "frontmost_before": front_before,
+                "frontmost_after": frontmost_pid(),
+                "state": state,
+            })
+            print(f"[{target.label}] {name} #{i + 1}: {runs[-1]}", flush=True)
+            time.sleep(0.3)
+        ok = [r for r in runs if r["landed"]]
+        result[name] = {
+            "success": f"{len(ok)}/{N}",
+            "routes": sorted({str(r["route"]) for r in runs}),
+            "observe_ms_median": (round(statistics.median(
+                [r["observe_ms"] for r in ok]), 1) if ok else None),
+            "cursor_moved": any(
+                abs(r["cursor_after"][0] - r["cursor_before"][0]) > 2 or
+                abs(r["cursor_after"][1] - r["cursor_before"][1]) > 2
+                for r in runs),
+            "browser_became_frontmost": any(
+                r["frontmost_after"] == pid and r["frontmost_before"] != pid
+                for r in runs),
+            "runs": runs,
+        }
+    result["final_count"] = count
+    return result
+
+
+async def amain():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--electron-bin", default=os.environ.get("ELECTRON_BIN"))
+    args = ap.parse_args()
+
+    from Cocoa import NSApplication, NSApplicationActivationPolicyAccessory
+    app = NSApplication.sharedApplication()
+    app.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
+
+    from desktop import VirtualDesktop, extract_ui_kdl
+    vd = VirtualDesktop(1280, 800, refresh_rate=60.0)
+    print(f"virtual display bounds={vd.bounds}", flush=True)
+    summary = {"bounds": vd.bounds}
+
+    binary = find_chromium()
+    print(f"chromium binary: {binary}", flush=True)
+    summary["chromium_binary"] = binary
+    if not binary:
+        print("SUMMARY " + json.dumps(summary, default=str))
+        return 1
+    ver = subprocess.run([binary, "--version"], capture_output=True,
+                         text=True, timeout=15)
+    summary["chromium_version"] = (ver.stdout or ver.stderr).strip()
+    print(f"chromium version: {summary['chromium_version']}", flush=True)
+
+    # AX exposure without the accessibility flag.
+    t = Target(vd, "chromium-noax")
+    try:
+        t.launch_chromium(binary, force_ax=False)
+        kdl = wait_window(vd, t.pid)
+        if kdl:
+            summary["ax_without_flag"] = {
+                "btn_exposed": find_element(kdl, "btn", "PressMe") is not None,
+                "input_exposed": find_element(kdl, "input", "") is not None,
+                "lines": len(kdl.splitlines()),
+            }
+            print(f"ax_without_flag: {summary['ax_without_flag']}", flush=True)
+            print("--- kdl (no flag) ---\n" + kdl + "\n---------------------",
+                  flush=True)
+        else:
+            summary["ax_without_flag"] = {"window_found": False}
+    finally:
+        t.stop()
+    time.sleep(1.0)
+
+    # Full route test with the flag.
+    t = Target(vd, "chromium")
+    try:
+        t.launch_chromium(binary, force_ax=True)
+        kdl = wait_window(vd, t.pid)
+        if not kdl:
+            summary["chromium"] = {"window_found": False}
+            print("SUMMARY " + json.dumps(summary, default=str))
+            return 1
+        # Let the page finish loading / AX tree settle.
+        wait_state(vd, t.pid, timeout=10.0)
+        kdl = extract_ui_kdl(vd.bounds)
+        summary["chromium"] = await run_routes(vd, t, kdl)
+    finally:
+        t.stop()
+    time.sleep(1.0)
+
+    # Electron, if provided.
+    if args.electron_bin and Path(args.electron_bin).exists():
+        t = Target(vd, "electron")
+        try:
+            t.launch_electron(args.electron_bin)
+            kdl = wait_window(vd, t.pid)
+            if kdl:
+                wait_state(vd, t.pid, timeout=10.0)
+                kdl = extract_ui_kdl(vd.bounds)
+                summary["electron"] = await run_routes(vd, t, kdl)
+            else:
+                summary["electron"] = {"window_found": False}
+        finally:
+            t.stop()
+    else:
+        summary["electron"] = {"tested": False,
+                               "reason": "electron binary not provided"}
+
+    print("SUMMARY " + json.dumps(summary, default=str), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(asyncio.run(amain()))

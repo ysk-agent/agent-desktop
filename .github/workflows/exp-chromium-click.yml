@@ -1,0 +1,35 @@
+name: exp-chromium-click
+
+on:
+  push:
+    paths:
+      - "experiments/chromium-click/**"
+      - ".github/workflows/exp-chromium-click.yml"
+  workflow_dispatch:
+
+jobs:
+  chromium-click-intel:
+    runs-on: macos-15-intel
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Sync dependencies
+        run: uv sync
+      - name: Install Chromium (Playwright build, single source, sequential)
+        run: uv run --with playwright python -m playwright install --no-shell chromium
+      - uses: pnpm/action-setup@v4
+        with:
+          version: latest
+      - name: Install Electron (optional; failure records as not tested)
+        id: electron
+        continue-on-error: true
+        working-directory: experiments/chromium-click/electron-app
+        run: pnpm install --ignore-workspace
+      - name: Chromium/Electron click experiment
+        run: |
+          ELECTRON_BIN=""
+          CANDIDATE="experiments/chromium-click/electron-app/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron"
+          if [ -x "$CANDIDATE" ]; then ELECTRON_BIN="$PWD/$CANDIDATE"; fi
+          echo "ELECTRON_BIN=$ELECTRON_BIN"
+          ELECTRON_BIN="$ELECTRON_BIN" uv run python experiments/chromium-click/chromium_click.py
