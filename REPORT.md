@@ -196,9 +196,43 @@ Wave 2のクリック経路は「AXPress（標準コントロール）＋刻印�
 ウィンドウタイトルに `x=999` 等が含まれてもジオメトリを誤読しない
 ことも含め、テストで固定しています。
 
+## Wave 2 統合の結果
+
+実キー検証は見送りのまま、モックのみで統合とCIフルループまで完了しました。
+
+- **Step 1 クリック三段構え（I1）**: UI KDLの `win` ノードに
+  `wid`（`kCGWindowNumber`）を含め、`Actions.click` は
+  ①ウィンドウ刻印付き `CGEventPostToPid`（wid既知時、主経路）
+  ②`AXPress`（wid不明でAX要素が対応する場合）
+  ③ロック付きHIDタップ（最終手段、ワープ＋復元）の順に選択します。
+  どの段も配送ackはなく、検証はbridgeのexpect/retryループである旨を
+  コードに明記しています。スモークでは主経路で着弾し、カーソルは
+  (10,10)→(10,10) で不動でした。
+- **Step 2 配置ヘルパー（I3）**: `desktop.move_window_to_display` を追加。
+  スモークでTextEditを仮想ディスプレイ上の (100,100) へ移動し、
+  抽出KDLに `wid` 付きで現れ、キャプチャが19,536→58,757 bytesに
+  変化することを確認しました（初回はドキュメントウィンドウの遅延で
+  失敗し、ポーリング＋再移動で修正）。
+- **Step 3 bridge仕様修正**: `base_url` を
+  `https://opencode.ai/inference/openai/v1` に修正しました。
+  計画書の `https://opencode.ai` は、SDKが `/chat/completions` を
+  付加するため誤りで、U8で公式ドキュメントから確認済みのURLを
+  採用しています。prefill `max_tokens` は5→64、
+  `x-opencode-session` はランナー毎のセッションIDを呼び出し毎に付与。
+- **Step 4 CIフルループ（F1）**: `scripts/e2e_demo.py` が
+  音声イベント→プリフィル→KDLストリーム→刻印クリック→
+  `expect "Clicked"` 検証→events.kdl確認の全7ステージPASS
+  （リトライ0回、クリック1回で着弾）。
+
+CI証拠: 単体テスト25件合格。
+[native-verify run 51042387891](https://github.com/ysk-agent/agent-desktop/actions/runs/51042387891)
+（スモーク全8項目PASS）、
+[e2e-demo run 51042060231](https://github.com/ysk-agent/agent-desktop/actions/runs/51042060231)
+（全7ステージPASS）。
+
 ## 未決・残件
 
-- Wave 2統合の実行可否（クリック三段構え、配置ヘルパー、音声マイク層、
-  Ember base URL修正。実キー検証は2026-12-22時点で見送り）
+- 音声マイク層（I4）と短い命令文での音声認識精度（20件程度の評価を推奨）
+- Ember実キー接続（I5/F2）は見送り中
 - 刻印付き投稿のChromium/Electron到達、AXPressのバックグラウンド分離条件
-- 短い命令文での音声認識精度（20件程度の評価を推奨）
+  （Tier 2のAX要素取得は実機未発火のため、形状が違えばHIDへ落ちる設計）

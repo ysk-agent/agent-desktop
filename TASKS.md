@@ -104,25 +104,25 @@ Shared frozen inputs for all Wave 1 units:
 
 ## Wave 2: integration (conditional on Wave 1 gates)
 
-- I1. Integrate the chosen click route into `Actions.click`
-  (only the route U1/U2/U3 support; update unit tests + smoke).
-  Outputs: `actions.py`, `tests/test_core.py`, `scripts/native_smoke.py`.
-- I2. Integrate the chosen type route into `Actions.type` (from U4).
-  Outputs: `actions.py` (after I1, to avoid collisions).
-- I3. Window-placement helper for real apps (only if U5 shows a route).
-  Outputs: `desktop.py` addition + smoke check.
+Status 2026-12-22: I1, I3, bridge spec fix, and F1 done and CI-green
+(see REPORT.md Wave 2 section). I2 needed no change (U4: current type
+route works). I4 not started. I5 deferred by Yosuke (no real-key
+verification yet).
+
+- I1. DONE. Three-tier `Actions.click`: window-stamped
+  `CGEventPostToPid` (wid in UI KDL) -> AXPress -> locked HID tap.
+- I2. DONE (no change). `Actions.type` current route verified by U4.
+- I3. DONE. `desktop.move_window_to_display` + smoke check.
 - I4. Voice producer as a runnable separate process with microphone
   input (only if U7 accuracy/latency are acceptable).
   Outputs: `voice-input/` completion.
-- I5. Ember end-to-end with a real key (only if U8 confirms the shape
-  and a key is provided): voice event -> prefill -> streamed KDL ->
-  verified click. Outputs: `scripts/e2e_demo.py` + RESULT.md.
+- I5. DEFERRED. Ember end-to-end with a real key.
 
 ## Wave 3: full loop
 
-- F1. CI full-loop demo: fake voice producer -> core -> mock/real
-  model -> action on target app -> `expect` verification, all in one
-  workflow run.
+- F1. DONE. CI full-loop demo with mock model
+  (`scripts/e2e_demo.py`, `.github/workflows/e2e-demo.yml`), all
+  7 stages PASS on macos-15-intel.
 - F2. M1 real-machine verification of the same loop, including overlay
   visibility and real-app behaviour that CI cannot show.
 
