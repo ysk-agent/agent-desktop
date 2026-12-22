@@ -6,6 +6,7 @@ from typing import Tuple, Optional
 import objc
 import Quartz
 from dispatch import DISPATCH_QUEUE_PRIORITY_HIGH, dispatch_get_global_queue
+from kdl_subset import escape_kdl_string
 from Cocoa import (
     NSView, NSWindow, NSColor, NSScreen,
     NSBorderlessWindowMask, NSBackingStoreBuffered, NSScreenSaverWindowLevel,
@@ -190,7 +191,8 @@ def extract_ui_kdl(bounds: Tuple[int, int, int, int], max_depth=12, max_elements
             wb = _ax_bounds(ax_win)
             if not wb or not (vx <= wb[0] + wb[2] // 2 < v_right and vy <= wb[1] + wb[3] // 2 < v_bottom):
                 continue
-            title = str(_ax_attr(ax_win, kAXTitleAttribute) or app_name).replace('"', "'")[:30]
+            title = escape_kdl_string(
+                str(_ax_attr(ax_win, kAXTitleAttribute) or app_name)[:30])
             lines.append(f'win "{title}" pid={pid} x={wb[0]-vx} y={wb[1]-vy} w={wb[2]} h={wb[3]} {{')
 
             queue = [(ax_win, 0)]
@@ -204,9 +206,11 @@ def extract_ui_kdl(bounds: Tuple[int, int, int, int], max_depth=12, max_elements
                     if eb and eb[2] > 2 and eb[3] > 2:
                         cx, cy = (eb[0] - vx) + eb[2] // 2, (eb[1] - vy) + eb[3] // 2
                         if 0 <= cx <= vw and 0 <= cy <= vh:
-                            lbl = str(_ax_attr(curr, kAXTitleAttribute) or _ax_attr(curr, kAXDescriptionAttribute) or "").replace('"', "'").replace("\n", " ")[:35]
+                            lbl = escape_kdl_string(str(
+                                _ax_attr(curr, kAXTitleAttribute)
+                                or _ax_attr(curr, kAXDescriptionAttribute) or "")[:35])
                             val = _ax_attr(curr, kAXValueAttribute)
-                            v_str = f' val="{str(val).replace(chr(34), chr(39))[:20]}"' if isinstance(val, str) and val else ""
+                            v_str = f' val="{escape_kdl_string(str(val)[:20])}"' if isinstance(val, str) and val else ""
                             lines.append(f'  {role} "{lbl}" id={eid} x={cx} y={cy}{v_str}')
                             eid += 1
                 for c in (_ax_attr(curr, kAXChildrenAttribute) or [])[:40]:

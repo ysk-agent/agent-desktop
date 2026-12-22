@@ -109,8 +109,35 @@ class TestActions(unittest.IsolatedAsyncioTestCase):
     async def test_expect_and_ignored_lines(self):
         await self.actions.dispatch_kdl_line('expect "完了"')
         self.assertEqual(self.actions.expect_substring, "完了")
-        for line in ["", "// comment", "{", "}", "nosuchcmd 1 2", "_cast 1 int"]:
-            await self.actions.dispatch_kdl_line(line)  # must not raise
+        for line in ["", "// comment", "{", "}", "nosuchcmd 1 2", "_cast 1 int",
+                     'btn "OK" id=1 x=100 y=200']:
+            # Ignored lines report False so callers log them as not executed.
+            self.assertFalse(await self.actions.dispatch_kdl_line(line), line)
+
+    async def test_semicolon_nodes_and_trailing_comment(self):
+        executed = await self.actions.dispatch_kdl_line(
+            "click 100 200; wait ms=1 // done")
+        self.assertTrue(executed)
+        self.assertEqual([pid for pid, _ in quartz.posts], [4242, 4242])
+
+    async def test_kdl_boolean_and_escapes(self):
+        await self.actions.dispatch_kdl_line("click 100 200")
+        quartz.posts.clear()
+        await self.actions.dispatch_kdl_line(r'type "a\nb \"q\"" enter=#true')
+        self.assertEqual(quartz.unicode_strings, ['a\nb "q"'])
+        self.assertIn((4242, ("key", 36, True)), quartz.posts)
+
+    async def test_malformed_lines_raise_not_reinterpret(self):
+        for line in ['type "hi" enter=maybe', "click 100 200 300",
+                     "click x=100 z=200", "click x=100 x=200",
+                     'type "unterminated']:
+            with self.assertRaises(ValueError, msg=line):
+                await self.actions.dispatch_kdl_line(line)
+
+    async def test_window_map_ignores_geometry_in_title(self):
+        self.actions.update_window_map(
+            'win "x=999 y=999 pid=1" pid=4242 x=10 y=20 w=400 h=300 {')
+        self.assertEqual(self.actions.window_rects, [(4242, 10, 20, 400, 300)])
 
 
 class TestInputServer(unittest.IsolatedAsyncioTestCase):
@@ -228,6 +255,16 @@ class TestBridge(unittest.IsolatedAsyncioTestCase):
         self.assertIn('user ts=', log)
         self.assertIn('"OKを押して"', log)
         self.assertIn('exec ts=', log)
+        self.assertIn('status="done"', log)
+
+    async def test_malformed_line_logged_error_stream_continues(self):
+        bridge.client = FakeClient([FakeStream(
+            ['type "hi" enter=maybe', "nosuchcmd 1", "click 100 200"])])
+        await self.runner.on_voice_start()
+        await self.runner.on_voice_end("テスト")
+        log = self.events_log()
+        self.assertIn('status="error:', log)
+        self.assertIn('status="ignored"', log)
         self.assertIn('status="done"', log)
 
     async def test_expect_failure_retries_once_with_fresh_screen(self):

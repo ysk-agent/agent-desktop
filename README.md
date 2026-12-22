@@ -28,6 +28,7 @@ discussed so far:
 agent-desktop/
 ├── AGENTS.md        # minimal guide for the agent; schema lives in actions.py
 ├── actions.py       # action schema + getattr KDL dispatcher/executor
+├── kdl_subset.py    # the exact KDL subset grammar (parser + escaping)
 ├── desktop.py       # virtual display + cursor overlay + AX→KDL + screenshot
 ├── bridge.py        # Ember 1.1 prefill + SSE execution + barge-in control
 ├── input_server.py  # voice-input boundary: JSON-lines event server (no audio deps)

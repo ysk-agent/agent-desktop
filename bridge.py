@@ -90,6 +90,19 @@ class AgentRunner:
                 reasoning_effort="low",
                 stream=True
             )
+            async def exec_line(line: str):
+                pending_lines.append(line)
+                try:
+                    executed = await self.actions.dispatch_kdl_line(line)
+                    status = "done" if executed else "ignored"
+                except ValueError as e:
+                    # Malformed KDL subset line: log and keep streaming,
+                    # never silently reinterpret and never kill the turn.
+                    status = f"error: {e}"
+                pending_lines.pop(0)
+                log_kdl(f'exec ts={time.time():.2f} "{_esc(line)}" '
+                        f'status="{_esc(status)}"')
+
             buf = ""
             async for chunk in stream:
                 delta = chunk.choices[0].delta.content
@@ -98,20 +111,11 @@ class AgentRunner:
                 buf += delta
                 while "\n" in buf:
                     line, buf = buf.split("\n", 1)
-                    line = line.strip()
-                    if not line:
-                        continue
-                    pending_lines.append(line)
-                    await self.actions.dispatch_kdl_line(line)
-                    pending_lines.pop(0)
-                    log_kdl(f'exec ts={time.time():.2f} "{_esc(line)}" status="done"')
+                    if line.strip():
+                        await exec_line(line.strip())
 
             if buf.strip():
-                line = buf.strip()
-                pending_lines.append(line)
-                await self.actions.dispatch_kdl_line(line)
-                pending_lines.pop(0)
-                log_kdl(f'exec ts={time.time():.2f} "{_esc(line)}" status="done"')
+                await exec_line(buf.strip())
 
             # expect指定があれば200ms後にローカル検証し、未達なら自動リトライ
             if self.actions.expect_substring and retry_count < 2:

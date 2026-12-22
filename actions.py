@@ -1,10 +1,11 @@
 import re
 import time
-import shlex
 import inspect
 import asyncio
 from typing import Optional, Tuple, get_type_hints
 import Quartz
+
+from kdl_subset import cast_value, escape_kdl_string, split_nodes, tokenize
 
 LOG_PATH = "logs/events.kdl"
 
@@ -13,7 +14,7 @@ def log_kdl(line: str):
         f.write(line + "\n")
 
 def _esc(text: str) -> str:
-    return str(text).replace("\n", " ").replace('"', '\\"')
+    return escape_kdl_string(text)
 
 class Actions:
     """LLMが参照するアクション定義兼エグゼキューター"""
@@ -32,9 +33,18 @@ class Actions:
         self.window_rects.clear()
         for line in ui_kdl.splitlines():
             if line.startswith("win "):
-                m = {k: int(v) for k, v in re.findall(r'(pid|x|y|w|h)=(-?\d+)', line)}
-                if len(m) == 5:
-                    self.window_rects.append((m["pid"], m["x"], m["y"], m["w"], m["h"]))
+                # Parse properties only after the quoted title, so a title
+                # containing e.g. "x=123" cannot pollute the geometry.
+                tokens = tokenize(line)
+                props = {}
+                for text, eq in tokens[1:]:
+                    if eq is not None:
+                        props[text[:eq]] = text[eq + 1:]
+                try:
+                    rect = tuple(int(props[k]) for k in ("pid", "x", "y", "w", "h"))
+                except (KeyError, ValueError):
+                    continue
+                self.window_rects.append(rect)
 
     def _resolve_pid(self, lx: int, ly: int) -> Optional[int]:
         for pid, rx, ry, rw, rh in self.window_rects:
@@ -95,46 +105,50 @@ class Actions:
         """アクション後のUI KDLに含まれるべき文字列を登録"""
         self.expect_substring = substring
 
-    async def dispatch_kdl_line(self, line: str):
-        """KDLの1行をパースしてgetattrでメソッドへ自動ディスパッチ"""
-        line = line.strip()
-        if not line or line.startswith("//") or line in ("{", "}"):
-            return
-        try:
-            tokens = shlex.split(line)
-        except ValueError:
-            tokens = line.split()
+    async def dispatch_kdl_line(self, line: str) -> bool:
+        """KDLサブセットの1行をパースしてgetattrでメソッドへ自動ディスパッチ。
 
-        cmd = tokens[0]
+        Returns True if at least one node executed. Unknown commands and
+        structural lines ({, }) return False so the caller can log them
+        as not executed. Malformed nodes (unknown property, extra value,
+        invalid boolean/number) raise ValueError.
+        """
+        executed = False
+        for node in split_nodes(line):
+            if node in ("{", "}"):
+                continue
+            if await self._dispatch_node(node):
+                executed = True
+        return executed
+
+    async def _dispatch_node(self, node: str) -> bool:
+        tokens = tokenize(node)
+        if not tokens:
+            return False
+        cmd = tokens[0][0]
         if cmd.startswith("_"):
-            return
+            return False
         fn = getattr(self, cmd, None)
-        if not callable(fn):
-            return
+        if not callable(fn) or cmd in ("dispatch_kdl_line", "update_window_map"):
+            return False
 
         hints = get_type_hints(fn)
-        sig = inspect.signature(fn)
+        param_names = list(inspect.signature(fn).parameters.keys())
         args, kwargs = [], {}
 
-        for tok in tokens[1:]:
-            if "=" in tok:
-                k, v = tok.split("=", 1)
-                if k in sig.parameters:
-                    kwargs[k] = self._cast(v, hints.get(k, str))
+        for text, eq in tokens[1:]:
+            if eq is not None:
+                k, v = text[:eq], text[eq + 1:]
+                if k not in param_names:
+                    raise ValueError(f"{cmd}: unknown property {k!r}")
+                if k in kwargs:
+                    raise ValueError(f"{cmd}: duplicate property {k!r}")
+                kwargs[k] = cast_value(v, hints.get(k, str))
             else:
                 idx = len(args)
-                param_names = list(sig.parameters.keys())
-                if idx < len(param_names):
-                    args.append(self._cast(tok, hints.get(param_names[idx], str)))
+                if idx >= len(param_names):
+                    raise ValueError(f"{cmd}: extra positional value {text!r}")
+                args.append(cast_value(text, hints.get(param_names[idx], str)))
 
         await fn(*args, **kwargs)
-
-    @staticmethod
-    def _cast(val: str, target_type):
-        if target_type is int:
-            return int(float(val))
-        if target_type is float:
-            return float(val)
-        if target_type is bool:
-            return val.lower() in ("true", "1", "yes")
-        return str(val)
+        return True
