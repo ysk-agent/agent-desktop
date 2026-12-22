@@ -269,9 +269,10 @@ def downscale_gray(jpeg, w=80, h=50):
     src = Quartz.CGImageSourceCreateWithData(jpeg, None)
     img = Quartz.CGImageSourceCreateImageAtIndex(src, 0, None)
     cs = Quartz.CGColorSpaceCreateDeviceGray()
-    ctx = Quartz.CGBitmapContextCreate(None, w, h, 8, w, cs, 0)
+    buf = bytearray(w * h)
+    ctx = Quartz.CGBitmapContextCreate(buf, w, h, 8, w, cs, 0)
     Quartz.CGContextDrawImage(ctx, Quartz.CGRectMake(0, 0, w, h), img)
-    return bytes(Quartz.CGBitmapContextGetData(ctx))
+    return bytes(buf)
 
 
 def mean_abs_diff(a, b):
@@ -594,7 +595,8 @@ def main() -> int:
             DETAILS["ax_observer"] = result
             return f"AXObserver API not fully exposed: {result}"
 
-        err, observer = create(target.pid, cb)
+        # PyObjC shape: AXObserverCreate(pid, callback, out) -> (err, obs)
+        err, observer = create(target.pid, cb, None)
         result["create_err"] = err
         if err != 0 or observer is None:
             DETAILS["ax_observer"] = result
