@@ -293,9 +293,23 @@ def main() -> int:
         return holder["ax_win"]
 
     def find_textedit_pid():
+        # NSWorkspace.runningApplications can be a stale snapshot in a
+        # process without a running run loop (observed on CI run
+        # 51037863556: TextEdit launched, pid never appeared there).
+        # Fall back to pgrep and the window list, which are live.
         for running in NSWorkspace.sharedWorkspace().runningApplications():
             if str(running.bundleIdentifier() or "") == "com.apple.TextEdit":
                 return int(running.processIdentifier())
+        proc = subprocess.run(["pgrep", "-x", "TextEdit"],
+                              capture_output=True, text=True, timeout=10)
+        pids = [int(p) for p in proc.stdout.split() if p.strip().isdigit()]
+        if pids:
+            return pids[0]
+        wins = Quartz.CGWindowListCopyWindowInfo(
+            Quartz.kCGWindowListOptionAll, Quartz.kCGNullWindowID) or []
+        for w in wins:
+            if w.get("kCGWindowOwnerName") == "TextEdit":
+                return int(w["kCGWindowOwnerPID"])
         return None
 
     def capture_stats():
