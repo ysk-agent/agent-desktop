@@ -162,7 +162,8 @@ macOS 15 / Intel / NSButtonでは成立しませんでした。
 - **U7 音声生産者**: Silero VAD＋Moonshine Tiny ja（47.9MB）で、
   日本語WAV 8.162秒を311–363msでデコード（RTF約0.04–0.05）、
   transcript完全一致。`voice_start` はonsetから約0.3秒遅延
-  （`min_speech_duration` 調整で改善余地）。短い命令文の精度は未測定。
+  （`min_speech_duration` 調整で改善余地）。短い命令文の精度は
+  say合成音声で測定済み（下記、experiments/say-stt）。
 - **U8 Ember**: `bridge.py` は現行のままでは動かない。base URLは
   `https://opencode.ai/inference/openai/v1` が正しく、モデル
   `muse-ember-1.1` は実在（有料、画像入力対応）。prefillの
@@ -232,7 +233,17 @@ CI証拠: 単体テスト25件合格。
 
 ## 未決・残件
 
-- 音声マイク層（I4）と短い命令文での音声認識精度（20件程度の評価を推奨）
+- 音声マイク層（I4）。短い命令文の精度はsay合成＋合成ノイズで測定済み
+  （experiments/say-stt、run 51047715138）: ランナーはcompact音声のみ
+  （enhanced/premiumなし、Otoyaなし）で悲観側の bound。Kyoko r=210は
+  素のファイルでexact 0/22・CER 0.61、前後1秒の無音パディングで
+  exact 11/22・CER 0.20まで改善し、支配要因はノイズより文脈パディング
+  だった。マイク層は発話前音声をリングバッファで保持すること。
+  pinkノイズはSNR 10dBでexact 8/22、0dBで3/22が検出漏れ。babbleは
+  10dBで2/5、0dBで3/5が先行音声に誤発火。rumble+50Hzハムは0dBでも
+  ほぼ無害。固有名詞（Safari/TextEdit/Moka・モカ）はほぼ認識されず、
+  「Mokaの今の気分」は全条件で「今の気分」等に落ちた。実マイク評価は
+  依然として必要
 - Ember実キー接続（I5/F2）は見送り中
 - NVIDIA APIキー（無料枠、毎分約40リクエスト・回数上限なし）の登録も
   後回し（2026-12-22決定。キー自体はYosukeが複数保有、こちらには未保管）
