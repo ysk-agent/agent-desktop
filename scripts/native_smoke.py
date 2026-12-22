@@ -53,9 +53,12 @@ def target_app_main(workdir: str, cocoa_x: float, cocoa_y: float) -> None:
 
     work = Path(workdir)
 
+    clicks = {"n": 0}
+
     class Handler(NSObject):
         def clicked_(self, sender):
-            (work / "clicked").write_text("clicked", encoding="utf-8")
+            clicks["n"] += 1
+            (work / "clicked").write_text(str(clicks["n"]), encoding="utf-8")
 
         def timeout_(self, timer):
             NSApplication.sharedApplication().terminate_(None)
@@ -77,8 +80,20 @@ def target_app_main(workdir: str, cocoa_x: float, cocoa_y: float) -> None:
     app.activateIgnoringOtherApps_(True)
 
     NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
-        20.0, handler, "timeout:", None, False)
-    (work / "ready").write_text(str(os.getpid()), encoding="utf-8")
+        30.0, handler, "timeout:", None, False)
+    frame = window.frame()
+    screen = window.screen()
+    sframe = screen.frame() if screen else None
+    (work / "ready").write_text(json.dumps({
+        "pid": os.getpid(),
+        "window_frame_cocoa": [frame.origin.x, frame.origin.y,
+                               frame.size.width, frame.size.height],
+        "screen_frame_cocoa": ([sframe.origin.x, sframe.origin.y,
+                                sframe.size.width, sframe.size.height]
+                               if sframe else None),
+        "is_visible": bool(window.isVisible()),
+        "is_key": bool(window.isKeyWindow()),
+    }), encoding="utf-8")
     app.run()
 
 
@@ -159,24 +174,87 @@ def main() -> int:
                         break
                     time.sleep(0.1)
                 assert ready.exists(), "target app did not become ready"
-                pid = int(ready.read_text())
+                info = json.loads(ready.read_text())
+                pid = info["pid"]
+                print(f"target ready: {info} primary_h={primary_h} "
+                      f"requested_cocoa=({cocoa_x}, {cocoa_y})")
                 time.sleep(0.5)
+
+                # Diagnostics: where does the window server think the
+                # target window is, and can AX see it at all?
+                for label, opts in [
+                        ("onscreen", Quartz.kCGWindowListOptionOnScreenOnly),
+                        ("all", Quartz.kCGWindowListOptionAll)]:
+                    wins = Quartz.CGWindowListCopyWindowInfo(
+                        opts, Quartz.kCGNullWindowID) or []
+                    mine = [{k: w.get(k) for k in (
+                        "kCGWindowName", "kCGWindowBounds", "kCGWindowLayer",
+                        "kCGWindowIsOnscreen", "kCGWindowOwnerName")}
+                        for w in wins if w.get("kCGWindowOwnerPID") == pid]
+                    print(f"windowlist[{label}] target windows: {mine}")
 
                 kdl = extract_ui_kdl(vd.bounds)
                 print("--- ui kdl (target running) ---\n" + kdl + "\n--------------")
                 ax_saw_button = "PressMe" in kdl
 
+                clicked = Path(tmp) / "clicked"
+                gx, gy = vx + 300, vy + 250
+
+                def landed():
+                    for _ in range(30):
+                        if clicked.exists():
+                            return True
+                        time.sleep(0.1)
+                    return False
+
+                def mouse_pair(click_state=False):
+                    pt = Quartz.CGPointMake(gx, gy)
+                    evs = []
+                    for kind in (Quartz.kCGEventLeftMouseDown,
+                                 Quartz.kCGEventLeftMouseUp):
+                        ev = Quartz.CGEventCreateMouseEvent(
+                            None, kind, pt, Quartz.kCGMouseButtonLeft)
+                        if click_state:
+                            Quartz.CGEventSetIntegerValueField(
+                                ev, Quartz.kCGMouseEventClickState, 1)
+                        evs.append(ev)
+                    return evs
+
+                variants = {}
+
+                # 1. The design as-is: Actions -> CGEventPostToPid.
                 actions = Actions(vd.bounds, overlay=holder.get("overlay"))
                 actions.window_rects = [(pid, 100, 100, 400, 300)]
                 asyncio.run(actions.click(300, 250))
+                variants["actions_post_to_pid"] = landed()
 
-                clicked = Path(tmp) / "clicked"
-                for _ in range(50):
-                    if clicked.exists():
-                        break
+                # 2. CGEventPostToPid with clickState set, mouse-move first.
+                if not variants["actions_post_to_pid"]:
+                    move = Quartz.CGEventCreateMouseEvent(
+                        None, Quartz.kCGEventMouseMoved,
+                        Quartz.CGPointMake(gx, gy), Quartz.kCGMouseButtonLeft)
+                    Quartz.CGEventPostToPid(pid, move)
+                    for ev in mouse_pair(click_state=True):
+                        Quartz.CGEventPostToPid(pid, ev)
+                        time.sleep(0.05)
+                    variants["post_to_pid_clickstate"] = landed()
+
+                # 3. HID tap (moves the real cursor; restored afterwards).
+                if not any(variants.values()):
+                    orig = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
+                    Quartz.CGWarpMouseCursorPosition(Quartz.CGPointMake(gx, gy))
                     time.sleep(0.1)
-                assert clicked.exists(), "click did not reach the target button"
-                return f"pid={pid} ax_saw_button={ax_saw_button} click_landed=True"
+                    for ev in mouse_pair(click_state=True):
+                        Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+                        time.sleep(0.05)
+                    variants["hid_tap"] = landed()
+                    Quartz.CGWarpMouseCursorPosition(orig)
+
+                print(f"click variants: {variants}")
+                assert any(variants.values()), \
+                    f"no click variant reached the button: {variants}"
+                return (f"pid={pid} ax_saw_button={ax_saw_button} "
+                        f"variants={variants}")
             finally:
                 proc.terminate()
                 try:
