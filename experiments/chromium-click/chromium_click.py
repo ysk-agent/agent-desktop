@@ -38,13 +38,15 @@ def find_chromium():
     if env and Path(env).exists():
         return env
     pats = [
-        str(Path.home() / "Library/Caches/ms-playwright/chromium-*/**/Chromium"),
-        str(Path.home() / "Library/Caches/ms-playwright/chromium-*/**/chrome"),
+        str(Path.home() / "Library/Caches/ms-playwright/chromium-*/**/Contents/MacOS/*"),
         "/Applications/Chromium.app/Contents/MacOS/Chromium",
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     ]
     for pat in pats:
         for hit in sorted(glob.glob(pat, recursive=True)):
+            name = Path(hit).name
+            if "Helper" in name or "Crashpad" in name:
+                continue
             if os.access(hit, os.X_OK) and Path(hit).is_file():
                 return hit
     return None
@@ -56,7 +58,8 @@ def parse_state(kdl, pid):
         if line.startswith("win ") and f"pid={pid}" in line:
             m = re.search(r'"c=(\d+) v=([^"]*)"', line)
             if m:
-                return int(m.group(1)), m.group(2)
+                # Chrome appends " - Google Chrome" to the AX window title.
+                return int(m.group(1)), m.group(2).split(" - ")[0].strip()
     return None
 
 
@@ -70,12 +73,44 @@ def find_element(kdl, role, label_part):
     return None
 
 
+def find_page_input(kdl):
+    """Lowest input element: the page input sits below the omnibox,
+    which is also an AX input and comes first in the tree (run
+    51055394719 typed into the omnibox and its dropdown then covered
+    the button)."""
+    best = None
+    for line in kdl.splitlines():
+        s = line.strip()
+        if s.startswith("input "):
+            m = re.search(r"x=(-?\d+) y=(-?\d+)", s)
+            if m and (best is None or int(m.group(2)) > best[1]):
+                best = (int(m.group(1)), int(m.group(2)))
+    return best
+
+
+def cdp_state(port):
+    """Ground-truth page title via DevTools HTTP /json/list."""
+    if not port:
+        return None
+    try:
+        import httpx
+        r = httpx.get(f"http://127.0.0.1:{port}/json/list", timeout=2.0)
+        for entry in r.json():
+            m = re.match(r"c=(\d+) v=(.*)", entry.get("title", ""))
+            if m:
+                return int(m.group(1)), m.group(2).strip()
+    except Exception:  # noqa: BLE001 - diagnostic only
+        return None
+    return None
+
+
 class Target:
     def __init__(self, vd, label):
         self.vd = vd
         self.label = label
         self.proc = None
         self.pid = None
+        self.cdp_port = None
         self.tmp = tempfile.mkdtemp(prefix=f"chromium-click-{label}-")
 
     def launch_chromium(self, binary, force_ax):
@@ -86,6 +121,7 @@ class Target:
             "--no-first-run", "--no-default-browser-check",
             "--disable-extensions", "--disable-background-networking",
             "--window-size=900,650",
+            "--remote-debugging-port=19222",
             f"--window-position={vx + 50},{vy + 50}",
         ]
         if force_ax:
@@ -94,14 +130,17 @@ class Target:
         self.proc = subprocess.Popen(
             args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.pid = self.proc.pid
+        self.cdp_port = 19222
 
     def launch_electron(self, binary):
         vx, vy, _, _ = self.vd.bounds
         env = dict(os.environ, WIN_X=str(vx + 50), WIN_Y=str(vy + 50))
         self.proc = subprocess.Popen(
-            [binary, str(HERE / "electron-app"), "--no-sandbox"],
+            [binary, str(HERE / "electron-app"), "--no-sandbox",
+             "--remote-debugging-port=19223"],
             env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.pid = self.proc.pid
+        self.cdp_port = 19223
 
     def stop(self):
         if self.proc:
@@ -136,18 +175,24 @@ def wait_window(vd, pid, timeout=30.0):
     return None
 
 
-def wait_state(vd, pid, want_count=None, want_value=None, timeout=3.0):
+def wait_state(vd, pid, want_count=None, want_value=None, timeout=3.0,
+               cdp_port=None):
+    """Poll AX title and CDP title; either reaching the wanted state
+    counts, so delivery is not confused with AX title staleness."""
     from desktop import extract_ui_kdl
     t0 = time.monotonic()
     deadline = t0 + timeout
     state = None
     while time.monotonic() < deadline:
-        state = parse_state(extract_ui_kdl(vd.bounds), pid)
-        if state is not None:
-            c, v = state
-            if (want_count is None or c >= want_count) and \
-               (want_value is None or v == want_value):
-                return state, (time.monotonic() - t0) * 1000
+        ax = parse_state(extract_ui_kdl(vd.bounds), pid)
+        cdp = cdp_state(cdp_port)
+        state = cdp or ax
+        for cand in (ax, cdp):
+            if cand is not None:
+                c, v = cand
+                if (want_count is None or c >= want_count) and \
+                   (want_value is None or v == want_value):
+                    return cand, (time.monotonic() - t0) * 1000
         time.sleep(0.05)
     return state, (time.monotonic() - t0) * 1000
 
@@ -172,7 +217,7 @@ async def run_routes(vd, target, kdl):
 
     pid = target.pid
     btn = find_element(kdl, "btn", "PressMe")
-    inp = find_element(kdl, "input", "")
+    inp = find_page_input(kdl)
     win = None
     for line in kdl.splitlines():
         if line.startswith("win ") and f"pid={pid}" in line:
@@ -200,7 +245,7 @@ async def run_routes(vd, target, kdl):
             a._try_ax_press = lambda *args: False
         return a
 
-    state, _ = wait_state(vd, pid, timeout=5.0)
+    state, _ = wait_state(vd, pid, timeout=5.0, cdp_port=target.cdp_port)
     result["initial_state"] = state
     count = state[0] if state else 0
 
@@ -211,7 +256,7 @@ async def run_routes(vd, target, kdl):
     a.last_pid = pid
     front_before = frontmost_pid()
     await a.type("abc123")
-    state, lat = wait_state(vd, pid, want_value="abc123", timeout=3.0)
+    state, lat = wait_state(vd, pid, want_value="abc123", timeout=3.0, cdp_port=target.cdp_port)
     result["keyboard"] = {
         "ok": bool(state and state[1] == "abc123"),
         "state": state, "latency_ms": round(lat, 1),
@@ -245,7 +290,7 @@ async def run_routes(vd, target, kdl):
             t0 = time.monotonic()
             await a.click(*btn_xy)
             click_ms = (time.monotonic() - t0) * 1000
-            state, lat = wait_state(vd, pid, want_count=count + 1, timeout=2.5)
+            state, lat = wait_state(vd, pid, want_count=count + 1, timeout=2.5, cdp_port=target.cdp_port)
             landed = bool(state and state[0] >= count + 1)
             if landed:
                 count = state[0]
@@ -312,7 +357,7 @@ async def amain():
         if kdl:
             summary["ax_without_flag"] = {
                 "btn_exposed": find_element(kdl, "btn", "PressMe") is not None,
-                "input_exposed": find_element(kdl, "input", "") is not None,
+                "input_exposed": find_page_input(kdl) is not None,
                 "lines": len(kdl.splitlines()),
             }
             print(f"ax_without_flag: {summary['ax_without_flag']}", flush=True)
@@ -334,7 +379,7 @@ async def amain():
             print("SUMMARY " + json.dumps(summary, default=str))
             return 1
         # Let the page finish loading / AX tree settle.
-        wait_state(vd, t.pid, timeout=10.0)
+        wait_state(vd, t.pid, timeout=10.0, cdp_port=t.cdp_port)
         kdl = extract_ui_kdl(vd.bounds)
         summary["chromium"] = await run_routes(vd, t, kdl)
     finally:
@@ -348,7 +393,7 @@ async def amain():
             t.launch_electron(args.electron_bin)
             kdl = wait_window(vd, t.pid)
             if kdl:
-                wait_state(vd, t.pid, timeout=10.0)
+                wait_state(vd, t.pid, timeout=10.0, cdp_port=t.cdp_port)
                 kdl = extract_ui_kdl(vd.bounds)
                 summary["electron"] = await run_routes(vd, t, kdl)
             else:

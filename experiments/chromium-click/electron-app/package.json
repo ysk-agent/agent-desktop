@@ -1,1 +1,1 @@
-{"devDependencies":{"electron":"latest"},"main":"main.js","name":"chromium-click-electron-target","private":true,"version":"0.1.0"}
+{"name": "chromium-click-electron-target", "version": "0.1.0", "private": true, "main": "main.js", "devDependencies": {"electron": "latest"}, "pnpm": {"onlyBuiltDependencies": ["electron"]}}
