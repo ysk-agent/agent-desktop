@@ -299,5 +299,20 @@ Silero VAD＋Moonshine Tiny ja、発話前リングバッファと文脈
 - Ember実キー接続（I5/F2）は見送り中
 - NVIDIA APIキー（無料枠、毎分約40リクエスト・回数上限なし）の登録も
   後回し（2026-12-22決定。キー自体はYosukeが複数保有、こちらには未保管）
-- 刻印付き投稿のChromium/Electron到達、AXPressのバックグラウンド分離条件
-  （Tier 2のAX要素取得は実機未発火のため、形状が違えばHIDへ落ちる設計）
+- Chromium/Electron到達は測定済み（experiments/chromium-click、
+  [run 51057362984](https://github.com/ysk-agent/agent-desktop/actions/runs/51057362984)）:
+  プライマリ表示では刻印・AXPress・HIDとも5/5着弾するが、仮想
+  ディスプレイ上ではマウス経路が全て0/5（mousemoveすら届かず、
+  AXヒットテストもプライマリ側へ写像される）。AXツリー探索による
+  直接AXPressは仮想Chromium・仮想Electronとも5/5、キーボード
+  post-to-pidも成功。ただしページ要素のAX露出には
+  `--force-renderer-accessibility` が必要で、実Electronアプリでの
+  有効化はアプリ依存。AXPressのバックグラウンド分離は未証明。
+  統合済み（2026-12-22、方針(a)）: `update_window_map` が要素マップ
+  （pid・wid・role・label・中心座標）を保持し、`click` はpressable
+  （btn/chk/link/tab）要素が中心半径24px内で一致したらツリー探索
+  AXPress（route=`axpress-tree`）を刻印より先に試す。Chromium系の
+  検出はしない。input/select・不一致・press失敗・同名要素が曖昧
+  （最近傍が明確でない）場合は従来順序（刻印→ヒットテスト
+  AXPress→HID）へ落ちる。残件は実ElectronアプリのAX露出有効化の
+  アプリ依存と、バックグラウンド分離の未証明のみ

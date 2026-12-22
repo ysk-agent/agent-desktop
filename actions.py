@@ -9,6 +9,24 @@ from kdl_subset import cast_value, escape_kdl_string, split_nodes, tokenize
 
 LOG_PATH = "logs/events.kdl"
 
+# UI KDL element roles (desktop.ROLE_MAP values) and the AX roles they
+# came from. Pressable roles are tried via tree-search AXPress before
+# any mouse route: on the virtual display Chromium/Electron mouse
+# events never reach the page (stamped/HID/hit-test all 0/5) while
+# direct AXPress on the tree element lands 5/5
+# (experiments/chromium-click, CI run 51057362984). No Chromium
+# detection: the rule is purely "pressable element at the point".
+_ELEMENT_AX_ROLE = {
+    "btn": "AXButton", "chk": "AXCheckBox", "link": "AXLink",
+    "tab": "AXTab", "input": "AXTextField", "select": "AXPopUpButton",
+    "menu": "AXMenuItem",
+}
+_PRESSABLE_ROLES = frozenset({"btn", "chk", "link", "tab"})
+# UI KDL carries element centres, not bounds, so "at the point" means
+# the nearest centre within this radius. Model clicks normally use
+# the exact centre from the KDL; the radius only absorbs rounding.
+_ELEMENT_MATCH_RADIUS = 24
+
 def log_kdl(line: str):
     with open(LOG_PATH, "a", encoding="utf-8") as f:
         f.write(line + "\n")
@@ -26,13 +44,48 @@ class Actions:
         self.agent_name = agent_name
         self.rgb = rgb
         self.window_rects = []  # [(pid, rx, ry, rw, rh, wid|None), ...]
+        # [{pid, wid, role, label, x, y}, ...] from UI KDL element
+        # lines; x/y are element centres in display-local coords.
+        self.element_map = []
         self.last_pid: Optional[int] = None
         self.last_click_route: Optional[str] = None
         self.expect_substring: Optional[str] = None
 
     def update_window_map(self, ui_kdl: str):
         self.window_rects.clear()
+        self.element_map.clear()
+        current = None  # (pid, wid|None) of the enclosing win block
         for line in ui_kdl.splitlines():
+            stripped = line.strip()
+            if stripped == "}":
+                current = None
+                continue
+            role = stripped.split(" ", 1)[0] if stripped else ""
+            if current is not None and role in _ELEMENT_AX_ROLE:
+                # Element line: `btn "label" id=1 x=100 y=200 [val=..]`.
+                # tokenize unescapes the quoted label, so labels with
+                # spaces/quotes survive; a label containing "x=999"
+                # stays inside its token and cannot pollute geometry.
+                try:
+                    tokens = tokenize(stripped)
+                except ValueError:
+                    continue
+                label = ""
+                props = {}
+                for text, eq in tokens[1:]:
+                    if eq is not None:
+                        props[text[:eq]] = text[eq + 1:]
+                    elif not label:
+                        label = text
+                try:
+                    cx, cy = int(props["x"]), int(props["y"])
+                except (KeyError, ValueError):
+                    continue
+                self.element_map.append({
+                    "pid": current[0], "wid": current[1], "role": role,
+                    "label": label, "x": cx, "y": cy,
+                })
+                continue
             if line.startswith("win "):
                 # Parse properties only after the quoted title, so a title
                 # containing e.g. "x=123" cannot pollute the geometry.
@@ -45,6 +98,7 @@ class Actions:
                     geometry = tuple(
                         int(props[k]) for k in ("pid", "x", "y", "w", "h"))
                 except (KeyError, ValueError):
+                    current = None
                     continue
                 # wid (kCGWindowNumber) is present in current UI KDL;
                 # older KDL without it parses as None, which simply
@@ -54,6 +108,7 @@ class Actions:
                 except ValueError:
                     wid = None
                 self.window_rects.append((*geometry, wid))
+                current = (geometry[0], wid)
 
     def _window_at(self, lx: int, ly: int):
         """Window-map entry containing the point, normalised to
@@ -236,12 +291,129 @@ class Actions:
         except Exception:
             return False
 
+    def _element_near(self, x: int, y: int):
+        """Nearest element-map entry whose centre is within
+        _ELEMENT_MATCH_RADIUS of the point, or None. Nearest wins
+        regardless of role, so a pressable element behind/near an
+        input is not pressed when the click targeted the input."""
+        best, best_d2 = None, _ELEMENT_MATCH_RADIUS ** 2
+        for el in self.element_map:
+            d2 = (el["x"] - x) ** 2 + (el["y"] - y) ** 2
+            if d2 <= best_d2:
+                best, best_d2 = el, d2
+        return best
+
+    @staticmethod
+    def _ax_value(AS, el, attr):
+        try:
+            err, val = AS.AXUIElementCopyAttributeValue(el, attr, None)
+        except Exception:
+            return None
+        return val if err == 0 else None
+
+    @staticmethod
+    def _ax_centre(AS, el):
+        """Global centre of an AX element, or None. AXPosition/AXSize
+        are AXValues on macOS; plain (x, y)/(w, h) tuples are accepted
+        so unit-test fakes need no AXValue machinery."""
+        pos = Actions._ax_value(AS, el, "AXPosition")
+        size = Actions._ax_value(AS, el, "AXSize")
+        if pos is None or size is None:
+            return None
+        def pair(v, type_name, attrs):
+            if isinstance(v, (tuple, list)) and len(v) == 2:
+                return float(v[0]), float(v[1])
+            get = getattr(AS, "AXValueGetValue", None)
+            if get is None:
+                return None
+            try:
+                ok, out = get(v, getattr(AS, type_name), None)
+            except Exception:
+                return None
+            if not ok:
+                return None
+            return float(getattr(out, attrs[0])), float(getattr(out, attrs[1]))
+        p = pair(pos, "kAXValueCGPointType", ("x", "y"))
+        s = pair(size, "kAXValueCGSizeType", ("width", "height"))
+        if p is None or s is None:
+            return None
+        return p[0] + s[0] / 2.0, p[1] + s[1] / 2.0
+
+    def _try_ax_press_tree(self, element, gx, gy) -> bool:
+        """Tree-search AXPress: walk the element's pid AX tree for
+        role+label matches and press the one nearest (gx, gy).
+
+        The UI KDL label is title-or-description truncated to 35
+        chars (desktop.extract_ui_kdl), so matching compares the
+        same truncation. Ambiguity rule: with several matches the
+        nearest centre wins only if it is clearly nearest (second
+        match >4px farther, positions known); otherwise return
+        False and let the mouse routes run rather than pressing a
+        guess. Any AX failure is likewise a plain False."""
+        try:
+            import ApplicationServices as AS
+        except ImportError:
+            return False
+        try:
+            app = AS.AXUIElementCreateApplication(element["pid"])
+            if app is None:
+                return False
+            want_role = _ELEMENT_AX_ROLE[element["role"]]
+            want_label = element["label"]
+            press = getattr(AS, "kAXPressAction", "AXPress")
+            matches = []
+            stack, seen = [app], 0
+            while stack and seen < 2000:
+                el = stack.pop()
+                seen += 1
+                if str(self._ax_value(AS, el, "AXRole")) == want_role:
+                    labels = [self._ax_value(AS, el, a)
+                              for a in ("AXTitle", "AXDescription")]
+                    if any(isinstance(t, str) and t[:35] == want_label
+                           for t in labels):
+                        err, names = AS.AXUIElementCopyActionNames(el, None)
+                        enabled = self._ax_value(AS, el, "AXEnabled")
+                        if (err == 0 and names
+                                and press in [str(n) for n in names]
+                                and enabled is not False):
+                            centre = self._ax_centre(AS, el)
+                            dist = (None if centre is None else
+                                    ((centre[0] - gx) ** 2
+                                     + (centre[1] - gy) ** 2) ** 0.5)
+                            matches.append((dist, el))
+                children = self._ax_value(AS, el, "AXChildren")
+                if children:
+                    try:
+                        stack.extend(list(children))
+                    except TypeError:
+                        pass
+            if not matches:
+                return False
+            if len(matches) == 1:
+                chosen = matches[0][1]
+            else:
+                if any(d is None for d, _ in matches):
+                    return False  # cannot rank: ambiguous
+                matches.sort(key=lambda m: m[0])
+                if matches[1][0] - matches[0][0] <= 4:
+                    return False  # still ambiguous
+                chosen = matches[0][1]
+            return int(AS.AXUIElementPerformAction(chosen, press)) == 0
+        except Exception:
+            return False
+
     async def click(self, x: int, y: int):
         """指定座標(1280x800内)をバックグラウンドクリック
 
-        Three-tier route selection (Wave 1 measurements, 2026-12-22,
+        Route selection (Wave 1 + Chromium measurements, 2026-12-22,
         macos-15-intel; see REPORT.md and experiments/):
 
+        Tier 0 -- tree-search AXPress, when the element map has a
+        pressable element (btn/chk/link/tab) at the point. Mouse
+        events do not reach Chromium/Electron pages on the virtual
+        display at all, while AXPress on the tree element lands;
+        for native controls AXPress also lands (U1). Input/select
+        and unmatched points skip this tier.
         Tier 1 -- window-stamped CGEventPostToPid, when the window
         map knows the target window's wid. Plain post-to-pid mouse
         events do NOT land; stamping window addressing (fields
@@ -267,6 +439,13 @@ class Actions:
             self.overlay.update_cursor(self.agent_id, self.agent_name, x, y, rgb=self.rgb, clicking=True)
         try:
             gx, gy = self.vx + x, self.vy + y
+
+            element = self._element_near(x, y)
+            if (element is not None
+                    and element["role"] in _PRESSABLE_ROLES
+                    and self._try_ax_press_tree(element, gx, gy)):
+                self.last_click_route = "axpress-tree"
+                return
 
             if entry is not None and entry[5] is not None:
                 # Build and stamp all three events before posting any,

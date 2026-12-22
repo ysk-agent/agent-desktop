@@ -112,6 +112,38 @@ def make_ax_stub(element=None, actions=(), perform_err=0, element_pid=4242,
     ax.AXUIElementPerformAction = perform
     return ax
 
+def make_ax_tree_stub(tree, perform_err=0):
+    """Fake ApplicationServices with an AX tree for tree-search
+    AXPress. tree: {element_id: {role, title, desc, children,
+    position, size, actions, enabled}}; "app" is the root returned
+    by AXUIElementCreateApplication. Hit-test returns no element,
+    so fallthrough routes stay deterministic."""
+    ax = make_ax_stub()
+    ax.kAXValueCGPointType = 1
+    ax.kAXValueCGSizeType = 2
+    ax.AXUIElementCreateApplication = lambda pid: "app"
+
+    def copy_attr(el, attr, out):
+        node = tree.get(el)
+        if node is None:
+            return -25204, None
+        key = {"AXRole": "role", "AXTitle": "title",
+               "AXDescription": "desc", "AXChildren": "children",
+               "AXPosition": "position", "AXSize": "size",
+               "AXEnabled": "enabled"}.get(attr)
+        if key is None or key not in node:
+            return -25204, None
+        return 0, node[key]
+
+    ax.AXUIElementCopyAttributeValue = copy_attr
+    ax.AXUIElementCopyActionNames = (
+        lambda el, out: (0, list(tree.get(el, {}).get("actions", ()))))
+    ax.AXUIElementPerformAction = (
+        lambda el, action: (ax.performed.append((el, action)),
+                            perform_err)[1])
+    return ax
+
+
 # --- Stub openai and desktop before importing bridge ----------------------
 openai_stub = types.ModuleType("openai")
 
@@ -294,6 +326,95 @@ class TestActions(unittest.IsolatedAsyncioTestCase):
         # Warp to global target (100+100, 50+200), restore to cursor.
         self.assertEqual(quartz.warps, [(200, 250), quartz.cursor])
         self.assertEqual(quartz.posts, [])
+
+    # --- element map + tree-search AXPress (Tier 0) -------------------
+
+    def _tree(self, buttons, perform_err=0):
+        """buttons: [(id, title, centre_global)] under one window."""
+        tree = {"app": {"role": "AXApplication", "children": ["win"]},
+                "win": {"role": "AXWindow",
+                        "children": [b[0] for b in buttons]}}
+        for bid, title, (cx, cy) in buttons:
+            tree[bid] = {"role": "AXButton", "title": title,
+                         "actions": ["AXPress"], "enabled": True,
+                         "position": (cx - 50, cy - 20), "size": (100, 40)}
+        ax = make_ax_tree_stub(tree, perform_err=perform_err)
+        sys.modules["ApplicationServices"] = ax
+        return ax
+
+    def test_element_map_parsing(self):
+        self.actions.update_window_map(
+            'win "App x=999" pid=4242 wid=777 x=0 y=0 w=1280 h=800 {\n'
+            '  btn "Save \\"now\\" please" id=1 x=100 y=200\n'
+            '  input "Search x=1" id=2 x=300 y=200 val="hi there"\n'
+            '  chk "" id=3 x=50 y=60\n'
+            '}\n'
+            'win "Other" pid=5555 x=0 y=0 w=400 h=300 {\n'
+            '  link "Docs" id=4 x=10 y=20\n'
+            '}')
+        self.assertEqual(self.actions.element_map, [
+            {"pid": 4242, "wid": 777, "role": "btn",
+             "label": 'Save "now" please', "x": 100, "y": 200},
+            {"pid": 4242, "wid": 777, "role": "input",
+             "label": "Search x=1", "x": 300, "y": 200},
+            {"pid": 4242, "wid": 777, "role": "chk",
+             "label": "", "x": 50, "y": 60},
+            {"pid": 5555, "wid": None, "role": "link",
+             "label": "Docs", "x": 10, "y": 20},
+        ])
+        self.assertEqual(len(self.actions.window_rects), 2)
+
+    async def test_pressable_match_tries_tree_press_first(self):
+        # btn "OK" centre (100, 200) local = (200, 250) global.
+        ax = self._tree([("b1", "OK", (200, 250))])
+        await self.actions.click(100, 200)
+        self.assertEqual(self.actions.last_click_route, "axpress-tree")
+        self.assertEqual(ax.performed, [("b1", "AXPress")])
+        self.assertEqual(quartz.posts, [])  # stamped route never ran
+
+    async def test_non_pressable_falls_through_to_stamped(self):
+        self.actions.update_window_map(
+            'win "Safari" pid=4242 wid=777 x=0 y=0 w=1280 h=800 {\n'
+            '  input "Search" id=1 x=100 y=200\n'
+            '  select "Sort" id=2 x=300 y=200\n'
+            '}')
+        ax = self._tree([("b1", "Search", (200, 250))])
+        await self.actions.click(100, 200)
+        self.assertEqual(self.actions.last_click_route, "stamped_post_to_pid")
+        await self.actions.click(300, 200)
+        self.assertEqual(self.actions.last_click_route, "stamped_post_to_pid")
+        self.assertEqual(ax.performed, [])
+
+    async def test_tree_press_failure_falls_through(self):
+        ax = self._tree([("b1", "OK", (200, 250))], perform_err=-25206)
+        await self.actions.click(100, 200)
+        self.assertEqual(ax.performed, [("b1", "AXPress")])  # attempted
+        self.assertEqual(self.actions.last_click_route, "stamped_post_to_pid")
+
+    async def test_tree_no_match_falls_through(self):
+        ax = self._tree([("b1", "Cancel", (200, 250))])
+        await self.actions.click(100, 200)
+        self.assertEqual(ax.performed, [])
+        self.assertEqual(self.actions.last_click_route, "stamped_post_to_pid")
+
+    async def test_ambiguous_same_label_falls_through(self):
+        # Two "OK" buttons equidistant from the click: press neither.
+        ax = self._tree([("b1", "OK", (200, 230)), ("b2", "OK", (200, 270))])
+        await self.actions.click(100, 200)
+        self.assertEqual(ax.performed, [])
+        self.assertEqual(self.actions.last_click_route, "stamped_post_to_pid")
+
+    async def test_same_label_nearest_wins(self):
+        ax = self._tree([("b1", "OK", (200, 250)), ("b2", "OK", (600, 250))])
+        await self.actions.click(100, 200)
+        self.assertEqual(self.actions.last_click_route, "axpress-tree")
+        self.assertEqual(ax.performed, [("b1", "AXPress")])
+
+    async def test_click_far_from_element_skips_tree_press(self):
+        ax = self._tree([("b1", "OK", (200, 250))])
+        await self.actions.click(500, 500)
+        self.assertEqual(ax.performed, [])
+        self.assertEqual(self.actions.last_click_route, "stamped_post_to_pid")
 
     async def test_hid_clicks_serialise_across_instances(self):
         self.actions.update_window_map(UI_KDL_NO_WID)

@@ -8,9 +8,10 @@ created -- everything else is reported, not fatal.
 
 The end-to-end check spawns a target AppKit app with a button placed on
 the virtual display, extracts the UI KDL (which must carry the window's
-wid), clicks the button through Actions -- which must take the primary
-window-stamped CGEventPostToPid route, cursor unmoved -- and verifies
-the click landed by the file the button writes. A second check moves
+wid), clicks the button through Actions twice -- centre click via
+tree-search AXPress, off-centre click via window-stamped
+CGEventPostToPid, cursor unmoved -- and verifies each click landed
+by the file the button writes. A second check moves
 real TextEdit onto the display via desktop.move_window_to_display and
 verifies it in the extracted KDL and the capture size.
 
@@ -253,11 +254,13 @@ def main() -> int:
                     loc = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
                     return (loc.x, loc.y)
 
-                # Primary route only: the extracted KDL must carry
-                # wid, Actions must stamp-post to the pid, the button
-                # must fire, and the real cursor must not move. No
-                # HID fallback is attempted here -- it would mask a
-                # broken stamped route.
+                # Two routes, both must land with the cursor unmoved:
+                # (1) click at the button centre from the element map
+                #     -> tree-search AXPress (Tier 0, the Chromium/
+                #     Electron route); (2) click on the button but
+                #     >24px from its centre -> window-stamped
+                #     CGEventPostToPid (Tier 1). No HID fallback is
+                #     acceptable here -- it would mask a broken route.
                 actions = Actions(vd.bounds, overlay=holder.get("overlay"))
                 actions.update_window_map(kdl)
                 entries = [e for e in actions.window_rects if e[0] == pid]
@@ -265,25 +268,41 @@ def main() -> int:
                     f"target wid missing from window map: "
                     f"rects={actions.window_rects}")
                 wid = entries[0][5]
+                btn = [e for e in actions.element_map
+                       if e["pid"] == pid and e["role"] == "btn"]
+                assert btn, f"button missing from element map: {actions.element_map}"
+                cx, cy = btn[0]["x"], btn[0]["y"]
+
+                def click_and_wait(x, y, want_count):
+                    asyncio.run(actions.click(x, y))
+                    for _ in range(30):
+                        if clicked.exists() and int(
+                                clicked.read_text(encoding="utf-8")) >= want_count:
+                            return True
+                        time.sleep(0.1)
+                    return False
+
                 cursor_before = cursor_pos()
-                asyncio.run(actions.click(300, 250))
-                landed = False
-                for _ in range(30):
-                    if clicked.exists():
-                        landed = True
-                        break
-                    time.sleep(0.1)
+                landed = click_and_wait(cx, cy, 1)
+                route_tree = actions.last_click_route
+                print(f"tree click route={route_tree} wid={wid} "
+                      f"landed={landed} at=({cx},{cy})")
+                assert landed, "tree AXPress click did not reach the button"
+                assert route_tree == "axpress-tree", f"route={route_tree}"
+
+                landed = click_and_wait(cx + 40, cy, 2)
+                route_stamped = actions.last_click_route
                 cursor_after = cursor_pos()
-                print(f"click route={actions.last_click_route} wid={wid} "
+                print(f"stamped click route={route_stamped} wid={wid} "
                       f"landed={landed} cursor {cursor_before} -> "
                       f"{cursor_after}")
                 assert landed, "stamped click did not reach the button"
-                assert actions.last_click_route == "stamped_post_to_pid", (
-                    f"route={actions.last_click_route}")
+                assert route_stamped == "stamped_post_to_pid", (
+                    f"route={route_stamped}")
                 assert (abs(cursor_after[0] - cursor_before[0]) <= 2
                         and abs(cursor_after[1] - cursor_before[1]) <= 2), (
                     f"cursor moved {cursor_before} -> {cursor_after}")
-                return (f"pid={pid} wid={wid} route={actions.last_click_route} "
+                return (f"pid={pid} wid={wid} routes={route_tree}+{route_stamped} "
                         f"ax_saw_button={ax_saw_button} "
                         f"cursor={cursor_before}->{cursor_after}")
             finally:
