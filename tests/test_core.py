@@ -314,7 +314,8 @@ class TestDesktopHelpers(unittest.TestCase):
     """Real desktop.py loaded with stubbed macOS modules: wid matching
     in extract_ui_kdl and move_window_to_display logic."""
 
-    def load_desktop(self, ax_windows_by_pid, cg_windows, running_apps=()):
+    def load_desktop(self, ax_windows_by_pid, cg_windows, running_apps=(),
+                     multi_mode="ok"):
         import importlib.util
 
         ax = types.ModuleType("ApplicationServices")
@@ -336,6 +337,19 @@ class TestDesktopHelpers(unittest.TestCase):
         ax.AXUIElementCopyAttributeValue = (
             lambda el, attr, out: (0, el.get(attr)) if attr in el
             else (-25204, None))
+        ax.multi_calls = []
+
+        class NSNull:  # placeholder for missing attributes
+            pass
+
+        def ax_multi(el, attrs, options, out):
+            ax.multi_calls.append((el, list(attrs)))
+            if multi_mode == "fail":
+                return -25204, None
+            return 0, [el.get(a, NSNull()) for a in attrs]
+
+        if multi_mode != "absent":
+            ax.AXUIElementCopyMultipleAttributeValues = ax_multi
 
         def ax_value_get(val, vtype, out):
             if val[0] == "point":
@@ -420,6 +434,30 @@ class TestDesktopHelpers(unittest.TestCase):
         kdl = module.extract_ui_kdl((1920, 0, 1280, 800))
         self.assertIn('win "Target" pid=4242 x=100', kdl)
         self.assertNotIn("wid=", kdl)
+
+    def test_extract_batched_placeholders_and_fallback(self):
+        btn = {"AXRole": "AXButton", "AXTitle": "PressMe",
+               "AXPosition": ("point", 2320, 300),
+               "AXSize": ("size", 80, 24), "AXChildren": []}
+        # No AXEnabled/AXDescription/AXValue: batched placeholders
+        # must not break emission or leak into the label.
+        win = self.ax_window("Target", 2020, 100, 400, 328)
+        win["AXChildren"] = [btn]
+        cg = [{"kCGWindowOwnerPID": 4242, "kCGWindowNumber": 555,
+               "kCGWindowOwnerName": "TargetApp",
+               "kCGWindowBounds": {"X": 2020, "Y": 100,
+                                   "Width": 400, "Height": 328}}]
+        module, ax = self.load_desktop({4242: [win]}, cg)
+        kdl = module.extract_ui_kdl((1920, 0, 1280, 800))
+        self.assertIn('btn "PressMe" id=1 x=440 y=312', kdl)
+        self.assertTrue(ax.multi_calls)  # batched path actually used
+        # Batched call failing (or absent) falls back to singles with
+        # identical output.
+        for mode in ("fail", "absent"):
+            module2, _ = self.load_desktop({4242: [win]}, cg,
+                                           multi_mode=mode)
+            self.assertEqual(
+                module2.extract_ui_kdl((1920, 0, 1280, 800)), kdl)
 
     def test_move_window_by_name_and_pid(self):
         win = self.ax_window("doc.txt", 213, 75, 661, 433)

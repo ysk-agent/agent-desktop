@@ -170,13 +170,64 @@ def _ax_attr(el, attr):
     err, val = AXUIElementCopyAttributeValue(el, attr, None)
     return val if err == 0 else None
 
-def _ax_bounds(el) -> Optional[Tuple[int, int, int, int]]:
-    p, s = _ax_attr(el, kAXPositionAttribute), _ax_attr(el, kAXSizeAttribute)
-    if not p or not s:
+# Batched attribute fetch: one AXUIElementCopyMultipleAttributeValues
+# per element instead of one IPC round trip per attribute. Measured
+# 2.20x on the 20-control target with byte-identical KDL
+# (experiments/ax-speed, CI run 51049699782). Missing attributes come
+# back as placeholders (NSNull / error values) with stop-on-error
+# off, so every value is type-checked at the call site. Returns None
+# when the batched call itself fails, so the caller can fall back to
+# per-attribute fetch for that element.
+_ELEM_ATTRS = [
+    kAXRoleAttribute, kAXEnabledAttribute, kAXPositionAttribute,
+    kAXSizeAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+    kAXValueAttribute, kAXChildrenAttribute,
+]
+
+def _ax_multi(el, attrs):
+    fn = getattr(_AS, "AXUIElementCopyMultipleAttributeValues", None)
+    if fn is None:
         return None
-    ok1, pt = AXValueGetValue(p, kAXValueCGPointType, None)
-    ok2, sz = AXValueGetValue(s, kAXValueCGSizeType, None)
+    try:
+        err, vals = fn(el, list(attrs), 0, None)
+    except Exception:  # noqa: BLE001 - fall back to singles
+        return None
+    if err != 0 or vals is None:
+        return None
+    vals = list(vals)
+    if len(vals) < len(attrs):
+        vals += [None] * (len(attrs) - len(vals))
+    return vals
+
+def _is_null(v):
+    return v is None or type(v).__name__ == "NSNull"
+
+def _as_str(v):
+    return v if isinstance(v, str) else None
+
+def _as_list(v):
+    # PyObjC NSArray is not a list/tuple instance; iterate it directly.
+    # NSNull / scalar placeholders raise TypeError -> empty.
+    if v is None or isinstance(v, (str, bytes)):
+        return []
+    try:
+        return list(v)
+    except TypeError:
+        return []
+
+def _bounds_from(pos, size) -> Optional[Tuple[int, int, int, int]]:
+    if _is_null(pos) or _is_null(size):
+        return None
+    try:
+        ok1, pt = AXValueGetValue(pos, kAXValueCGPointType, None)
+        ok2, sz = AXValueGetValue(size, kAXValueCGSizeType, None)
+    except Exception:  # noqa: BLE001 - placeholder value, not AXValue
+        return None
     return (int(pt.x), int(pt.y), int(sz.width), int(sz.height)) if (ok1 and ok2) else None
+
+def _ax_bounds(el) -> Optional[Tuple[int, int, int, int]]:
+    return _bounds_from(_ax_attr(el, kAXPositionAttribute),
+                        _ax_attr(el, kAXSizeAttribute))
 
 def extract_ui_kdl(bounds: Tuple[int, int, int, int], max_depth=12, max_elements=120) -> str:
     vx, vy, vw, vh = bounds
@@ -234,20 +285,25 @@ def extract_ui_kdl(bounds: Tuple[int, int, int, int], max_depth=12, max_elements
                 curr, depth = queue.pop(0)
                 if depth > max_depth:
                     continue
-                role = ROLE_MAP.get(_ax_attr(curr, kAXRoleAttribute))
-                if role and _ax_attr(curr, kAXEnabledAttribute) is not False:
-                    eb = _ax_bounds(curr)
+                vals = _ax_multi(curr, _ELEM_ATTRS)
+                if vals is None:  # batched call failed: per-attribute
+                    vals = [_ax_attr(curr, a) for a in _ELEM_ATTRS]
+                (role_raw, enabled, pos, size,
+                 title_v, desc, val, children) = vals
+                role = ROLE_MAP.get(_as_str(role_raw))
+                # enabled placeholder/None passes, matching the old
+                # per-attribute path (_ax_attr None, `is not False`).
+                if role and enabled is not False:
+                    eb = _bounds_from(pos, size)
                     if eb and eb[2] > 2 and eb[3] > 2:
                         cx, cy = (eb[0] - vx) + eb[2] // 2, (eb[1] - vy) + eb[3] // 2
                         if 0 <= cx <= vw and 0 <= cy <= vh:
-                            lbl = escape_kdl_string(str(
-                                _ax_attr(curr, kAXTitleAttribute)
-                                or _ax_attr(curr, kAXDescriptionAttribute) or "")[:35])
-                            val = _ax_attr(curr, kAXValueAttribute)
-                            v_str = f' val="{escape_kdl_string(str(val)[:20])}"' if isinstance(val, str) and val else ""
+                            lbl = escape_kdl_string(
+                                (_as_str(title_v) or _as_str(desc) or "")[:35])
+                            v_str = f' val="{escape_kdl_string(val[:20])}"' if isinstance(val, str) and val else ""
                             lines.append(f'  {role} "{lbl}" id={eid} x={cx} y={cy}{v_str}')
                             eid += 1
-                for c in (_ax_attr(curr, kAXChildrenAttribute) or [])[:40]:
+                for c in _as_list(children)[:40]:
                     queue.append((c, depth + 1))
             lines.append("}")
     return "\n".join(lines)
