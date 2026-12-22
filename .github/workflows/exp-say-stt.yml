@@ -1,0 +1,27 @@
+name: exp-say-stt
+
+on:
+  push:
+    paths:
+      - "experiments/say-stt/**"
+      - ".github/workflows/exp-say-stt.yml"
+      - "voice-input/producer.py"
+      - "voice-input/download_models.py"
+  workflow_dispatch:
+
+jobs:
+  say-stt-intel:
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Sync voice-input dependencies
+        working-directory: voice-input
+        run: uv sync
+      - name: Download STT models (sequential)
+        working-directory: voice-input
+        run: uv run python download_models.py
+      - name: say synthesis + Moonshine STT accuracy
+        working-directory: voice-input
+        run: uv run python ../experiments/say-stt/say_stt.py
