@@ -235,11 +235,35 @@ Wave 2のクリック経路は「AXPress（標準コントロール）＋刻印�
   要素は単発取得へフォールバックします。要素参照キャッシュ
   （2.73倍）は無効化設計が要るため未統合で、リングバッファ
   設計と合わせて入れる想定です。
+- **Step 6 リングバッファ統合**: `desktop.RingBuffer` を追加し、
+  `VirtualDesktop.start_ring()`／`stop_ring()` で所有します。
+  フレームは既定15fpsでJPEG bytes＋SHA-1を5秒分保持（実験では
+  20fps×5秒で4.14MB）、AXスナップショットは200ms間隔で5秒分
+  （0.022MB）。AXObserver（アプリ＋ウィンドウ要素へ
+  value/title/created/destroyed/focus通知、1秒間隔で新規pidを
+  再走査）で即時リフレッシュし、登録失敗時はポーリングのみへ
+  劣化します（`observer_active`／`observer_error` で観測可能）。
+  スライスAPIは `latest_frame`／`latest_stable_frame`
+  （前フレームとハッシュ一致＝安定）／`latest_ax_kdl` で、
+  いずれも（データ、タイムスタンプ、鮮度ms）を返します。
+  bridgeのプリフィル準備はリング稼働中はスライスを使い、
+  空・停止中はオンデマンド取得へフォールバックします
+  （メッセージ構築は同一）。実験
+  （experiments/ring-buffer、
+  [run 51054004763](https://github.com/ysk-agent/agent-desktop/actions/runs/51054004763)）
+  ではスライス中央値0.024ms対オンデマンド52.6ms・p95 207.6ms、
+  AXObserver通知遅延は定常1.8〜2.7msでした。スモークでは
+  フレーム鮮度21.2ms・AX鮮度181.2msで停止時スレッド漏れなし
+  （対象アプリ起動前のためobserverは未登録で、劣化ではなく
+  登録対象なし）。適応間引きは未実装です。候補として、単一
+  ウィンドウの安定判定を精密化する代わりに複数ウィンドウで
+  失敗前提の並行試行を行い成功した枝を採用する形もあり得ます
+  （未決定・未実装）。
 
-CI証拠: 単体テスト26件合格。
-[native-verify run 51050403553](https://github.com/ysk-agent/agent-desktop/actions/runs/51050403553)
-（スモーク全項目PASS）、
-[e2e-demo run 51050403344](https://github.com/ysk-agent/agent-desktop/actions/runs/51050403344)
+CI証拠: 単体テスト33件合格。
+[native-verify run 51054670419](https://github.com/ysk-agent/agent-desktop/actions/runs/51054670419)
+（スモーク全9項目PASS、ring_buffer含む）、
+[e2e-demo run 51054670244](https://github.com/ysk-agent/agent-desktop/actions/runs/51054670244)
 （全7ステージPASS）。
 
 ## 設計含意: 音声は1クリック単位ではない
