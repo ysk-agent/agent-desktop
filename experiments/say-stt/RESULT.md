@@ -12,13 +12,24 @@ runner? Exact-match count, character error rate, voice_start lag, and
 decode time, across speaking rates (`say -r` 160/210/260) and Japanese
 voices (Kyoko / Otoya if present).
 
+Noise conditions: synthetic environment-noise profiles (approximations,
+generated locally with numpy, no external dataset) mixed at
+SNR 20/10/0 dB into the primary voice at 210 wpm — (1) pink noise
+(room/fan-like) on all 20 commands; (2) low-frequency rumble + 50 Hz
+hum (appliance/AC), (3) intermittent keyboard-click transients,
+(4) babble-like mix (multiple `say` voices reading unrelated text at
+offsets) on a 5-command subset. Noise runs pad 1.0 s of noise-only
+audio before/after the speech so VAD false triggers and segment splits
+are observable (voice_start count, segment count, negative onset lag).
+
 ## Caveat
 
 `say`-synthesized speech is far cleaner than real microphone audio (no
-noise, no reverb, canonical pronunciation, no disfluency), so these
-numbers bound STT accuracy **from above**. They are not a substitute for
-microphone evaluation; the mic layer (I4) still needs its own recorded
-command set.
+reverb, canonical pronunciation, no disfluency), and the noise profiles
+are synthetic approximations of environments, not recordings of them,
+so these numbers bound STT accuracy **from above**. They are not a
+substitute for microphone evaluation; the mic layer (I4) still needs
+its own recorded command set.
 
 ## Method
 

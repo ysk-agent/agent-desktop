@@ -19,10 +19,21 @@ punctuation/whitespace from both sides (raw transcripts also reported).
 voice_start lag = VAD onset-detected audio time minus RMS-estimated
 true onset. Decode time is the Moonshine decode wall time per sample.
 
+Noise conditions (approximations, generated locally with numpy - no
+external noise dataset): the primary voice at 210 wpm is mixed at
+SNR 20/10/0 dB with (1) pink noise (room/fan-like), all 20 commands;
+(2) low-frequency rumble + 50 Hz hum (appliance/AC), (3) intermittent
+keyboard-click transients, (4) babble-like mix (multiple `say` voices
+reading unrelated text at offsets) - profiles 2-4 on a 5-command
+subset. Noise runs pad 1.0 s of noise-only audio before and after the
+speech so VAD false triggers in the lead-in are observable
+(voice_start count, segment count, negative onset lag). These are
+synthetic approximations of environments, not recordings of them.
+
 Caveat: `say`-synthesized speech is far cleaner than real microphone
-audio (no noise, no reverb, canonical pronunciation), so these numbers
-bound STT accuracy from above. They are not a substitute for mic
-evaluation.
+audio (no reverb, canonical pronunciation, no disfluency), and the
+noise profiles are approximations, so these numbers bound STT accuracy
+from above. They are not a substitute for mic evaluation.
 
 Run (from repo root, models fetched by voice-input/download_models.py):
     cd voice-input && uv sync && uv run python download_models.py
@@ -34,6 +45,7 @@ import re
 import statistics
 import subprocess
 import sys
+import zlib
 import time
 from pathlib import Path
 
@@ -85,10 +97,24 @@ def rms_onset_s(samples: np.ndarray) -> float:
 def run_sample(recognizer, wav: Path) -> dict:
     """Producer-path VAD + decode for one WAV; recognizer shared."""
     samples, info = producer.load_wav_mono_16k(wav)
+    return run_samples(recognizer, samples, speech_offset_s=0.0,
+                       duration_s=info["duration_s"])
+
+
+def run_samples(recognizer, samples: np.ndarray, speech_offset_s: float,
+                duration_s: float) -> dict:
+    """Producer-path VAD + decode on 16 kHz float samples.
+
+    speech_offset_s: where the clean speech starts inside `samples`
+    (noise lead-in padding); onset lag is measured against the RMS
+    onset of the speech region, so a negative lag means the VAD
+    false-triggered on lead-in noise.
+    """
     vad = producer.create_vad(producer.DEFAULT_VAD_MODEL, threshold=0.5,
                               min_silence=0.5, min_speech=0.25,
                               max_speech=20.0)
     onset_detected = None
+    voice_starts = 0
     was_speech = False
     segments = []
     decode_total = 0.0
@@ -112,22 +138,129 @@ def run_sample(recognizer, wav: Path) -> dict:
         chunk = samples[offset:offset + producer.WINDOW_SIZE]
         vad.accept_waveform(chunk)
         is_speech = vad.is_speech_detected()
-        if is_speech and not was_speech and onset_detected is None:
-            onset_detected = (offset + len(chunk)) / producer.SAMPLE_RATE
+        if is_speech and not was_speech:
+            voice_starts += 1
+            if onset_detected is None:
+                onset_detected = (offset + len(chunk)) / producer.SAMPLE_RATE
         was_speech = is_speech
         drain()
     vad.flush()
     drain()
 
-    onset_true = rms_onset_s(samples)
+    speech_start = int(speech_offset_s * producer.SAMPLE_RATE)
+    onset_true = speech_offset_s + rms_onset_s(samples[speech_start:])
     return {
         "transcript": "".join(segments),
         "segments": len(segments),
-        "duration_s": round(info["duration_s"], 3),
+        "voice_starts": voice_starts,
+        "duration_s": round(duration_s, 3),
         "voice_start_lag_s": (round(onset_detected - onset_true, 3)
                               if onset_detected is not None else None),
         "decode_ms": round(decode_total * 1000, 1),
     }
+
+
+# --------------------------------------------------------------------------
+# Synthetic environment-noise profiles (approximations, numpy-generated)
+# --------------------------------------------------------------------------
+
+SR = producer.SAMPLE_RATE
+NOISE_SNRS_DB = [20, 10, 0]
+NOISE_PAD_S = 1.0
+NOISE_SUBSET_IDS = ["cmd01", "cmd04", "cmd08", "cmd11", "cmd16"]
+BABBLE_TEXTS = [
+    "今日の会議は三時から始まります。資料を事前に確認しておいてください。",
+    "電車が遅れているので、到着は少し遅くなりそうです。申し訳ありません。",
+    "新しいレストランが駅前にできたらしいです。今度一緒に行ってみましょう。",
+]
+
+
+def _shape_spectrum(noise: np.ndarray, gain_fn) -> np.ndarray:
+    spec = np.fft.rfft(noise)
+    freqs = np.fft.rfftfreq(len(noise), 1.0 / SR)
+    spec = spec * gain_fn(freqs)
+    return np.fft.irfft(spec, len(noise))
+
+
+def noise_pink(n: int, rng: np.random.Generator) -> np.ndarray:
+    white = rng.standard_normal(n)
+    return _shape_spectrum(
+        white, lambda f: 1.0 / np.sqrt(np.maximum(f, 20.0)))
+
+
+def noise_rumble_hum(n: int, rng: np.random.Generator) -> np.ndarray:
+    white = rng.standard_normal(n)
+    rumble = _shape_spectrum(
+        white, lambda f: np.exp(-f / 120.0))  # low-frequency dominated
+    t = np.arange(n) / SR
+    hum = (np.sin(2 * np.pi * 50 * t)
+           + 0.4 * np.sin(2 * np.pi * 100 * t)
+           + 0.2 * np.sin(2 * np.pi * 150 * t))
+    rumble = rumble / (np.std(rumble) + 1e-9)
+    hum = hum / (np.std(hum) + 1e-9)
+    return rumble + 0.7 * hum
+
+
+def noise_keyboard(n: int, rng: np.random.Generator) -> np.ndarray:
+    out = np.zeros(n)
+    t = 0.05
+    while t < n / SR - 0.05:
+        start = int(t * SR)
+        dur = int(0.03 * SR)
+        burst = rng.standard_normal(dur)
+        burst = np.diff(np.concatenate([[0.0], burst]))  # highpass-ish
+        env = np.exp(-np.arange(dur) / (0.006 * SR))
+        thock = np.sin(2 * np.pi * 180 * np.arange(dur) / SR) * env
+        click = (burst * env + 0.5 * thock) * rng.uniform(0.6, 1.0)
+        end = min(n, start + dur)
+        out[start:end] += click[:end - start]
+        t += rng.exponential(1.0 / 3.0)  # ~3 clicks/s, Poisson
+    return out
+
+
+def make_babble_tracks(voices: list[str], audio_dir: Path) -> list[np.ndarray]:
+    """Unrelated-text say tracks; voice/rate combos as pseudo-speakers."""
+    combos = [(voices[0], 185), (voices[-1], 235), (voices[0], 285)]
+    tracks = []
+    for i, (voice, rate) in enumerate(combos):
+        wav = audio_dir / f"babble-{i}.wav"
+        synthesize(voice, rate, BABBLE_TEXTS[i], wav)
+        samples, _ = producer.load_wav_mono_16k(wav)
+        tracks.append(samples.astype(np.float64))
+    return tracks
+
+
+def noise_babble(n: int, rng: np.random.Generator,
+                 tracks: list[np.ndarray]) -> np.ndarray:
+    out = np.zeros(n)
+    for track in tracks:
+        offset = int(rng.integers(0, len(track)))
+        tiled = np.tile(np.roll(track, offset), n // len(track) + 2)[:n]
+        out += tiled
+    # Slight lowpass: babble through a wall / across a room.
+    return _shape_spectrum(out, lambda f: 1.0 / (1.0 + (f / 2500.0) ** 2))
+
+
+def mix_at_snr(speech: np.ndarray, noise: np.ndarray,
+               snr_db: float) -> np.ndarray:
+    """Pad speech with noise-only lead/tail, mix noise at target SNR.
+
+    SNR is defined on whole-file speech RMS vs noise RMS over the full
+    padded length.
+    """
+    pad = int(NOISE_PAD_S * SR)
+    total = len(speech) + 2 * pad
+    assert len(noise) >= total
+    noise = noise[:total]
+    speech_rms = float(np.sqrt(np.mean(speech.astype(np.float64) ** 2)))
+    noise_rms = float(np.sqrt(np.mean(noise ** 2))) + 1e-12
+    noise = noise * (speech_rms / (10 ** (snr_db / 20.0)) / noise_rms)
+    mix = noise.copy()
+    mix[pad:pad + len(speech)] += speech.astype(np.float64)
+    peak = float(np.max(np.abs(mix)))
+    if peak > 0.99:
+        mix *= 0.99 / peak  # uniform scale: SNR preserved
+    return mix.astype(np.float32)
 
 
 def normalize(text: str) -> str:
@@ -217,6 +350,85 @@ def main() -> int:
               f"lag_median={summary['lag_median_s']}s lag_max={summary['lag_max_s']}s "
               f"decode_median={summary['decode_median_ms']}ms "
               f"decode_max={summary['decode_max_ms']}ms")
+
+    # --- Synthetic environment-noise conditions (approximations) ---
+    babble_tracks = make_babble_tracks(ordered, audio_dir)
+    profiles = {
+        "pink": (lambda n, rng: noise_pink(n, rng), None),  # all 20
+        "rumble_hum": (lambda n, rng: noise_rumble_hum(n, rng),
+                       NOISE_SUBSET_IDS),
+        "keyboard": (lambda n, rng: noise_keyboard(n, rng),
+                     NOISE_SUBSET_IDS),
+        "babble": (lambda n, rng: noise_babble(n, rng, babble_tracks),
+                   NOISE_SUBSET_IDS),
+    }
+    results["noise_conditions"] = []
+    for profile, (gen, subset_ids) in profiles.items():
+        chosen = [s for s in samples
+                  if subset_ids is None or s["id"] in subset_ids]
+        for snr_db in NOISE_SNRS_DB:
+            rows = []
+            for s in chosen:
+                wav = audio_dir / f"{primary}-{SECONDARY_RATE}-{s['id']}.wav"
+                speech, info = producer.load_wav_mono_16k(wav)
+                rng = np.random.default_rng(
+                    zlib.crc32(f"{profile}:{s['id']}".encode()))
+                total = len(speech) + 2 * int(NOISE_PAD_S * SR)
+                mix = mix_at_snr(speech, gen(total, rng), snr_db)
+                r = run_samples(recognizer, mix,
+                                speech_offset_s=NOISE_PAD_S,
+                                duration_s=len(mix) / SR)
+                exp_n = normalize(s["text"])
+                got_n = normalize(r["transcript"])
+                rows.append({
+                    "id": s["id"], "expected": s["text"],
+                    "transcript": r["transcript"],
+                    "exact": exp_n == got_n,
+                    "edits": edit_distance(exp_n, got_n),
+                    "expected_chars": len(exp_n),
+                    "segments": r["segments"],
+                    "voice_starts": r["voice_starts"],
+                    "voice_start_lag_s": r["voice_start_lag_s"],
+                    "decode_ms": r["decode_ms"],
+                })
+                print(f"[noise {profile} snr={snr_db}dB] {s['id']} "
+                      f"expected={s['text']!r} got={r['transcript']!r} "
+                      f"exact={rows[-1]['exact']} seg={r['segments']} "
+                      f"starts={r['voice_starts']} "
+                      f"lag={r['voice_start_lag_s']}s "
+                      f"decode={r['decode_ms']}ms")
+            exact = sum(r["exact"] for r in rows)
+            micro_cer = (sum(r["edits"] for r in rows)
+                         / sum(r["expected_chars"] for r in rows))
+            lags = [r["voice_start_lag_s"] for r in rows
+                    if r["voice_start_lag_s"] is not None]
+            summary = {
+                "profile": profile, "snr_db": snr_db,
+                "voice": primary, "rate": SECONDARY_RATE,
+                "exact": exact, "n": len(rows),
+                "micro_cer": round(micro_cer, 4),
+                "voice_starts_total": sum(r["voice_starts"] for r in rows),
+                "segments_total": sum(r["segments"] for r in rows),
+                "false_trigger_samples": sum(
+                    1 for r in rows
+                    if r["voice_starts"] > 1
+                    or (r["voice_start_lag_s"] is not None
+                        and r["voice_start_lag_s"] < 0)),
+                "lag_median_s": (round(statistics.median(lags), 3)
+                                 if lags else None),
+                "decode_median_ms": round(statistics.median(
+                    [r["decode_ms"] for r in rows]), 1),
+                "rows": rows,
+            }
+            results["noise_conditions"].append(summary)
+            print(f"SUMMARY noise profile={profile} snr={snr_db}dB "
+                  f"exact={exact}/{len(rows)} "
+                  f"micro_cer={summary['micro_cer']} "
+                  f"voice_starts={summary['voice_starts_total']} "
+                  f"segments={summary['segments_total']} "
+                  f"false_trigger_samples={summary['false_trigger_samples']} "
+                  f"lag_median={summary['lag_median_s']}s "
+                  f"decode_median={summary['decode_median_ms']}ms")
 
     (HERE / "results.json").write_text(
         json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
