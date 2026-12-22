@@ -297,8 +297,11 @@ Silero VAD＋Moonshine Tiny ja、発話前リングバッファと文脈
   「Mokaの今の気分」は全条件で「今の気分」等に落ちた。実マイク評価は
   依然として必要
 - Ember実キー接続（I5/F2）は見送り中
-- NVIDIA APIキー（無料枠、毎分約40リクエスト・回数上限なし）の登録も
-  後回し（2026-12-22決定。キー自体はYosukeが複数保有、こちらには未保管）
+- NVIDIA APIキー（無料枠、毎分約40リクエスト・回数上限なし）:
+  2026-12-23にMacから収集してVMへ保存する指示が出たが、Macへ接続
+  できず未完了。保存先 `~/.config/nvidia-keys/`（700）用意済み。
+  先頭に `#` が付いたものと `# invalid` 付きのものは使用不可なので
+  収集対象から除外する
 - Chromium/Electron到達は測定済み（experiments/chromium-click、
   [run 51057362984](https://github.com/ysk-agent/agent-desktop/actions/runs/51057362984)）:
   プライマリ表示では刻印・AXPress・HIDとも5/5着弾するが、仮想
