@@ -1,0 +1,20 @@
+name: exp-ax-speed
+
+on:
+  push:
+    paths:
+      - "experiments/ax-speed/**"
+      - ".github/workflows/exp-ax-speed.yml"
+  workflow_dispatch:
+
+jobs:
+  ax-speed-intel:
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Sync dependencies
+        run: uv sync
+      - name: AX extraction speedup experiment
+        run: uv run python experiments/ax-speed/ax_speed.py
