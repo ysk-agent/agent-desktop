@@ -325,6 +325,55 @@ async def run_routes(vd, target, kdl):
     if diag["direct_axpress_landed"]:
         count = state["c"]
     diag["state_after_axpress"] = state
+    # Repeat direct AXPress to n=5 total.
+    press_ok = 1 if diag["direct_axpress_landed"] else 0
+    for _ in range(4):
+        try:
+            import ApplicationServices as AS
+            app_ref = AS.AXUIElementCreateApplication(pid)
+            stack, el_found = [app_ref], None
+            seen = 0
+            while stack and seen < 600:
+                el = stack.pop(); seen += 1
+                _, title = AS.AXUIElementCopyAttributeValue(el, "AXTitle", None)
+                _, role = AS.AXUIElementCopyAttributeValue(el, "AXRole", None)
+                if str(title) == "PressMe" and str(role) == "AXButton":
+                    el_found = el; break
+                err_c, children = AS.AXUIElementCopyAttributeValue(el, "AXChildren", None)
+                if err_c == 0 and children:
+                    stack.extend(list(children))
+            if el_found is not None:
+                AS.AXUIElementPerformAction(el_found, "AXPress")
+        except Exception:  # noqa: BLE001
+            pass
+        state, _ = wait_state(vd, pid, want_count=count + 1, timeout=2.0,
+                              cdp_port=target.cdp_port)
+        if state and state["c"] >= count + 1:
+            press_ok += 1
+            count = state["c"]
+    diag["direct_axpress_success"] = f"{press_ok}/5"
+    # What does hit-testing at the button point return?
+    try:
+        import ApplicationServices as AS
+        system = AS.AXUIElementCreateSystemWide()
+        err, el = AS.AXUIElementCopyElementAtPosition(
+            system, float(vd.bounds[0] + btn_xy[0]),
+            float(vd.bounds[1] + btn_xy[1]), None)
+        chain = []
+        for _ in range(6):
+            if el is None:
+                break
+            _, role = AS.AXUIElementCopyAttributeValue(el, "AXRole", None)
+            _, title = AS.AXUIElementCopyAttributeValue(el, "AXTitle", None)
+            err_a, names = AS.AXUIElementCopyActionNames(el, None)
+            chain.append({"role": str(role), "title": str(title),
+                          "actions": [str(n) for n in (names or [])]})
+            err_p, el = AS.AXUIElementCopyAttributeValue(el, "AXParent", None)
+            if err_p != 0:
+                break
+        diag["hit_test_chain"] = {"err": int(err), "chain": chain}
+    except Exception as e:  # noqa: BLE001
+        diag["hit_test_chain"] = f"{type(e).__name__}: {e}"
 
     gx, gy = vd.bounds[0] + btn_xy[0], vd.bounds[1] + btn_xy[1]
     orig = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
@@ -458,6 +507,50 @@ async def amain():
         summary["chromium"] = await run_routes(vd, t, kdl)
     finally:
         t.stop()
+    time.sleep(1.0)
+
+    # Control: same browser on the PRIMARY display. Separates
+    # "Chromium ignores synthetic mouse" from "virtual display".
+    try:
+        from Cocoa import NSScreen
+        pf = NSScreen.screens()[0].frame()
+        primary_bounds = (0, 0, int(pf.size.width), int(pf.size.height))
+        t = Target(vd, "chromium-primary")
+        try:
+            vx, vy = vd.bounds[0], vd.bounds[1]
+            # Launch at primary coordinates by temporarily faking bounds.
+            class FakeVD:
+                bounds = (-50, -50, 1280, 800)
+                def capture_jpeg_bytes(self):
+                    return vd.capture_jpeg_bytes()
+            t.vd = FakeVD()
+            t.launch_chromium(binary, force_ax=True)
+            t.vd = vd
+            # Wait for window in primary-bounds extraction.
+            deadline = time.monotonic() + 30
+            kdl = None
+            while time.monotonic() < deadline:
+                cand = extract_ui_kdl(primary_bounds)
+                if any(l.startswith("win ") and f"pid={t.pid}" in l
+                       for l in cand.splitlines()):
+                    kdl = cand
+                    break
+                time.sleep(0.5)
+            if kdl:
+                wait_state(vd, t.pid, timeout=10.0, cdp_port=t.cdp_port)
+                kdl = extract_ui_kdl(primary_bounds)
+                class PrimaryVD:
+                    bounds = primary_bounds
+                    def capture_jpeg_bytes(self):
+                        return vd.capture_jpeg_bytes()
+                summary["chromium_primary"] = await run_routes(
+                    PrimaryVD(), t, kdl)
+            else:
+                summary["chromium_primary"] = {"window_found": False}
+        finally:
+            t.stop()
+    except Exception as e:  # noqa: BLE001
+        summary["chromium_primary"] = {"error": f"{type(e).__name__}: {e}"}
     time.sleep(1.0)
 
     # Electron, if provided.
