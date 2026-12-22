@@ -224,11 +224,22 @@ Wave 2のクリック経路は「AXPress（標準コントロール）＋刻印�
   音声イベント→プリフィル→KDLストリーム→刻印クリック→
   `expect "Clicked"` 検証→events.kdl確認の全7ステージPASS
   （リトライ0回、クリック1回で着弾）。
+- **Step 5 AX抽出一括取得**: `extract_ui_kdl` の属性取得を
+  要素ごとの `AXUIElementCopyMultipleAttributeValues` 1回
+  （8属性一括）に置き換えました。別CI実験
+  （experiments/ax-speed、
+  [run 51049699782](https://github.com/ysk-agent/agent-desktop/actions/runs/51049699782)）
+  で20コントロール対象が30.33→13.81ms（2.20倍、p95も約半分）、
+  出力KDLはバイト単位で完全一致。欠落属性のプレースホルダ
+  （NSNull等）は型チェックで処理し、一括取得自体が失敗した
+  要素は単発取得へフォールバックします。要素参照キャッシュ
+  （2.73倍）は無効化設計が要るため未統合で、リングバッファ
+  設計と合わせて入れる想定です。
 
-CI証拠: 単体テスト25件合格。
-[native-verify run 51042387891](https://github.com/ysk-agent/agent-desktop/actions/runs/51042387891)
-（スモーク全8項目PASS）、
-[e2e-demo run 51042060231](https://github.com/ysk-agent/agent-desktop/actions/runs/51042060231)
+CI証拠: 単体テスト26件合格。
+[native-verify run 51050403553](https://github.com/ysk-agent/agent-desktop/actions/runs/51050403553)
+（スモーク全項目PASS）、
+[e2e-demo run 51050403344](https://github.com/ysk-agent/agent-desktop/actions/runs/51050403344)
 （全7ステージPASS）。
 
 ## 設計含意: 音声は1クリック単位ではない
