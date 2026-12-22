@@ -1,0 +1,139 @@
+import os
+import time
+import asyncio
+from pathlib import Path
+from typing import Optional
+from openai import AsyncOpenAI
+from actions import Actions, log_kdl, _esc
+from desktop import VirtualDesktop, MultiCursorOverlay, extract_ui_kdl
+
+client = AsyncOpenAI(
+    base_url="https://opencode.ai",
+    api_key=os.environ.get("OPENCODE_API_KEY", "YOUR_KEY")
+)
+MODEL_ID = "muse-ember-1.1"
+
+class AgentRunner:
+    def __init__(self, desktop: VirtualDesktop, overlay: MultiCursorOverlay):
+        self.desktop = desktop
+        self.actions = Actions(desktop.bounds, overlay=overlay)
+        self.messages = []
+        self.prefill_task: Optional[asyncio.Task] = None
+        self.exec_task: Optional[asyncio.Task] = None
+
+    def _build_static_context(self) -> str:
+        agents = Path("AGENTS.md").read_text(encoding="utf-8")
+        schema_code = Path("actions.py").read_text(encoding="utf-8").split("def update_window_map")[0]
+        mem = Path("memory.kdl").read_text(encoding="utf-8") if os.path.exists("memory.kdl") else ""
+        logs = "\n".join(Path("logs/events.kdl").read_text(encoding="utf-8").splitlines()[-25:]) if os.path.exists("logs/events.kdl") else ""
+        return f"{agents}\n\n## Action Schema\n```python\n{schema_code}\n```\n\n## Memory\n{mem}\n\n## Recent Logs\n{logs}"
+
+    async def on_voice_start(self):
+        """VADが発話開始（または割り込み）を検知した瞬間に発火"""
+        # 1. 実行中の前タスクがあれば即座に割り込みキャンセル
+        if self.exec_task and not self.exec_task.done():
+            self.exec_task.cancel()
+            try:
+                await self.exec_task
+            except asyncio.CancelledError:
+                pass
+        if self.prefill_task and not self.prefill_task.done():
+            self.prefill_task.cancel()
+
+        # 2. 最新スクショとUI KDLを並列取得（約15ms）
+        img_b64, ui_kdl = await asyncio.gather(
+            asyncio.to_thread(self.desktop.capture_jpeg_b64),
+            asyncio.to_thread(extract_ui_kdl, self.desktop.bounds)
+        )
+        self.actions.update_window_map(ui_kdl)
+
+        # 3. Turn 1: 画像 + UI KDL + MD/logs を送りつけて "ok" でKVキャッシュを温める
+        self.messages = [
+            {"role": "system", "content": self._build_static_context()},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}},
+                    {"type": "text", "text": f"## Current UI\n{ui_kdl}\n\nReply with 'ok' only."}
+                ]
+            }
+        ]
+        self.prefill_task = asyncio.create_task(self._run_prefill())
+
+    async def _run_prefill(self):
+        res = await client.chat.completions.create(
+            model=MODEL_ID,
+            messages=self.messages,
+            reasoning_effort="low",
+            max_tokens=5
+        )
+        self.messages.append({"role": "assistant", "content": res.choices[0].message.content or "ok"})
+
+    async def on_voice_end(self, transcript: str):
+        """STTがテキスト確定した瞬間に発火"""
+        log_kdl(f'user ts={time.time():.2f} "{_esc(transcript)}"')
+        self.exec_task = asyncio.create_task(self._execute_turn(transcript))
+        await self.exec_task
+
+    async def _execute_turn(self, transcript: str, retry_count: int = 0):
+        if self.prefill_task:
+            await self.prefill_task
+
+        self.messages.append({"role": "user", "content": transcript})
+        self.actions.expect_substring = None
+        pending_lines = []
+
+        try:
+            stream = await client.chat.completions.create(
+                model=MODEL_ID,
+                messages=self.messages,
+                reasoning_effort="low",
+                stream=True
+            )
+            buf = ""
+            async for chunk in stream:
+                delta = chunk.choices[0].delta.content
+                if not delta:
+                    continue
+                buf += delta
+                while "\n" in buf:
+                    line, buf = buf.split("\n", 1)
+                    line = line.strip()
+                    if not line:
+                        continue
+                    pending_lines.append(line)
+                    await self.actions.dispatch_kdl_line(line)
+                    pending_lines.pop(0)
+                    log_kdl(f'exec ts={time.time():.2f} "{_esc(line)}" status="done"')
+
+            if buf.strip():
+                line = buf.strip()
+                pending_lines.append(line)
+                await self.actions.dispatch_kdl_line(line)
+                pending_lines.pop(0)
+                log_kdl(f'exec ts={time.time():.2f} "{_esc(line)}" status="done"')
+
+            # expect指定があれば200ms後にローカル検証し、未達なら自動リトライ
+            if self.actions.expect_substring and retry_count < 2:
+                await asyncio.sleep(0.2)
+                new_kdl = await asyncio.to_thread(extract_ui_kdl, self.desktop.bounds)
+                if self.actions.expect_substring not in new_kdl:
+                    new_img = await asyncio.to_thread(self.desktop.capture_jpeg_b64)
+                    self.actions.update_window_map(new_kdl)
+                    self.messages.append({
+                        "role": "user",
+                        "content": [
+                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{new_img}"}},
+                            {"type": "text", "text": f"Expectation '{self.actions.expect_substring}' failed. Updated UI:\n{new_kdl}\nRetry with adjusted KDL."}
+                        ]
+                    })
+                    await self._execute_turn("Retry based on updated screen.", retry_count + 1)
+
+        except asyncio.CancelledError:
+            ts = f"{time.time():.2f}"
+            if pending_lines:
+                dropped = "\n".join(f'  dropped "{_esc(c)}"' for c in pending_lines)
+                log_kdl(f'interrupt ts={ts} reason="barge_in" {{\n{dropped}\n}}')
+            else:
+                log_kdl(f'interrupt ts={ts} reason="barge_in"')
+            raise

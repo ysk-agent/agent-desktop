@@ -1,0 +1,14 @@
+[project]
+name = "agent-desktop"
+version = "0.1.0"
+description = "1280x800 macOS virtual desktop agent: CGVirtualDisplay, AX-to-KDL extraction, Actions dispatcher, Ember speculative prefill bridge"
+requires-python = ">=3.11"
+dependencies = [
+    "openai",
+    "pyobjc-framework-Cocoa; sys_platform == 'darwin'",
+    "pyobjc-framework-Quartz; sys_platform == 'darwin'",
+    "pyobjc-framework-ApplicationServices; sys_platform == 'darwin'",
+]
+
+[tool.uv]
+package = false
