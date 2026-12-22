@@ -1,0 +1,17 @@
+name: e2e-demo
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  e2e-intel:
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Sync dependencies
+        run: uv sync
+      - name: Full-loop demo (fake voice -> mock model -> click -> expect)
+        run: uv run python scripts/e2e_demo.py

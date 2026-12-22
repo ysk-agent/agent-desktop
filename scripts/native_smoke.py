@@ -7,9 +7,12 @@ Exit code is non-zero only if the virtual display itself cannot be
 created -- everything else is reported, not fatal.
 
 The end-to-end check spawns a target AppKit app with a button placed on
-the virtual display, extracts the UI KDL, clicks the button through
-Actions (CGEventPostToPid), and verifies the click landed by the file
-the button writes.
+the virtual display, extracts the UI KDL (which must carry the window's
+wid), clicks the button through Actions -- which must take the primary
+window-stamped CGEventPostToPid route, cursor unmoved -- and verifies
+the click landed by the file the button writes. A second check moves
+real TextEdit onto the display via desktop.move_window_to_display and
+verifies it in the extracted KDL and the capture size.
 
 Usage: uv run python scripts/native_smoke.py
 """
@@ -19,6 +22,9 @@ import base64
 import json
 import os
 import platform
+import re
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -111,7 +117,7 @@ def main() -> int:
     print(f"macOS: {platform.mac_ver()[0]} python: {platform.python_version()}")
 
     from Cocoa import (NSApplication, NSApplicationActivationPolicyAccessory,
-                       NSScreen)
+                       NSRunningApplication, NSScreen, NSWorkspace)
     import Quartz
     from ApplicationServices import AXIsProcessTrusted
 
@@ -123,7 +129,8 @@ def main() -> int:
         check("screen_capture_access",
               lambda: f"CGPreflightScreenCaptureAccess={Quartz.CGPreflightScreenCaptureAccess()}")
 
-    from desktop import MultiCursorOverlay, VirtualDesktop, extract_ui_kdl
+    from desktop import (MultiCursorOverlay, VirtualDesktop, extract_ui_kdl,
+                         move_window_to_display)
     from actions import Actions
 
     holder = {}
@@ -207,63 +214,44 @@ def main() -> int:
                 ax_saw_button = "PressMe" in kdl
 
                 clicked = Path(tmp) / "clicked"
-                gx, gy = vx + 300, vy + 250
 
-                def landed():
-                    for _ in range(30):
-                        if clicked.exists():
-                            return True
-                        time.sleep(0.1)
-                    return False
+                def cursor_pos():
+                    loc = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
+                    return (loc.x, loc.y)
 
-                def mouse_pair(click_state=False):
-                    pt = Quartz.CGPointMake(gx, gy)
-                    evs = []
-                    for kind in (Quartz.kCGEventLeftMouseDown,
-                                 Quartz.kCGEventLeftMouseUp):
-                        ev = Quartz.CGEventCreateMouseEvent(
-                            None, kind, pt, Quartz.kCGMouseButtonLeft)
-                        if click_state:
-                            Quartz.CGEventSetIntegerValueField(
-                                ev, Quartz.kCGMouseEventClickState, 1)
-                        evs.append(ev)
-                    return evs
-
-                variants = {}
-
-                # 1. The design as-is: Actions -> CGEventPostToPid.
+                # Primary route only: the extracted KDL must carry
+                # wid, Actions must stamp-post to the pid, the button
+                # must fire, and the real cursor must not move. No
+                # HID fallback is attempted here -- it would mask a
+                # broken stamped route.
                 actions = Actions(vd.bounds, overlay=holder.get("overlay"))
-                actions.window_rects = [(pid, 100, 100, 400, 300)]
+                actions.update_window_map(kdl)
+                entries = [e for e in actions.window_rects if e[0] == pid]
+                assert entries and entries[0][5] is not None, (
+                    f"target wid missing from window map: "
+                    f"rects={actions.window_rects}")
+                wid = entries[0][5]
+                cursor_before = cursor_pos()
                 asyncio.run(actions.click(300, 250))
-                variants["actions_post_to_pid"] = landed()
-
-                # 2. CGEventPostToPid with clickState set, mouse-move first.
-                if not variants["actions_post_to_pid"]:
-                    move = Quartz.CGEventCreateMouseEvent(
-                        None, Quartz.kCGEventMouseMoved,
-                        Quartz.CGPointMake(gx, gy), Quartz.kCGMouseButtonLeft)
-                    Quartz.CGEventPostToPid(pid, move)
-                    for ev in mouse_pair(click_state=True):
-                        Quartz.CGEventPostToPid(pid, ev)
-                        time.sleep(0.05)
-                    variants["post_to_pid_clickstate"] = landed()
-
-                # 3. HID tap (moves the real cursor; restored afterwards).
-                if not any(variants.values()):
-                    orig = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
-                    Quartz.CGWarpMouseCursorPosition(Quartz.CGPointMake(gx, gy))
+                landed = False
+                for _ in range(30):
+                    if clicked.exists():
+                        landed = True
+                        break
                     time.sleep(0.1)
-                    for ev in mouse_pair(click_state=True):
-                        Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
-                        time.sleep(0.05)
-                    variants["hid_tap"] = landed()
-                    Quartz.CGWarpMouseCursorPosition(orig)
-
-                print(f"click variants: {variants}")
-                assert any(variants.values()), \
-                    f"no click variant reached the button: {variants}"
-                return (f"pid={pid} ax_saw_button={ax_saw_button} "
-                        f"variants={variants}")
+                cursor_after = cursor_pos()
+                print(f"click route={actions.last_click_route} wid={wid} "
+                      f"landed={landed} cursor {cursor_before} -> "
+                      f"{cursor_after}")
+                assert landed, "stamped click did not reach the button"
+                assert actions.last_click_route == "stamped_post_to_pid", (
+                    f"route={actions.last_click_route}")
+                assert (abs(cursor_after[0] - cursor_before[0]) <= 2
+                        and abs(cursor_after[1] - cursor_before[1]) <= 2), (
+                    f"cursor moved {cursor_before} -> {cursor_after}")
+                return (f"pid={pid} wid={wid} route={actions.last_click_route} "
+                        f"ax_saw_button={ax_saw_button} "
+                        f"cursor={cursor_before}->{cursor_after}")
             finally:
                 proc.terminate()
                 try:
@@ -272,6 +260,111 @@ def main() -> int:
                     proc.kill()
 
     check("end_to_end_click", end_to_end)
+
+    def find_textedit_pid():
+        # U5 pattern: NSWorkspace can be a stale snapshot without a
+        # run loop; pgrep and the window list are live fallbacks.
+        for running in NSWorkspace.sharedWorkspace().runningApplications():
+            if str(running.bundleIdentifier() or "") == "com.apple.TextEdit":
+                return int(running.processIdentifier())
+        proc = subprocess.run(["pgrep", "-x", "TextEdit"],
+                              capture_output=True, text=True, timeout=10)
+        pids = [int(p) for p in proc.stdout.split() if p.strip().isdigit()]
+        if pids:
+            return pids[0]
+        wins = Quartz.CGWindowListCopyWindowInfo(
+            Quartz.kCGWindowListOptionAll, Quartz.kCGNullWindowID) or []
+        for w in wins:
+            if w.get("kCGWindowOwnerName") == "TextEdit":
+                return int(w["kCGWindowOwnerPID"])
+        return None
+
+    def terminate_textedit(pid):
+        if not pid:
+            return "no pid"
+        steps = []
+        running = NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+        if running is not None:
+            steps.append(f"terminate={bool(running.terminate())}")
+            for _ in range(30):
+                if running.isTerminated():
+                    break
+                time.sleep(0.1)
+            if not running.isTerminated():
+                steps.append(f"forceTerminate={bool(running.forceTerminate())}")
+                time.sleep(0.5)
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            os.kill(pid, sig)
+            steps.append(f"sent {sig.name}")
+            time.sleep(0.5)
+        return f"pid={pid} steps={steps}"
+
+    def textedit_move():
+        # U5 pattern: open TextEdit on a marker file, move it onto
+        # the virtual display with the AX position helper, then see
+        # it in extract_ui_kdl (with wid) and in the capture size.
+        capture_before = len(base64.b64decode(vd.capture_jpeg_b64()))
+        tmpdir = tempfile.mkdtemp(prefix="agent-desktop-smoke-")
+        pid = None
+        try:
+            marker = f"agent-desktop-smoke-{os.getpid()}"
+            doc = Path(tmpdir) / f"{marker}.txt"
+            doc.write_text(
+                "agent-desktop native smoke window-placement check\n"
+                + ("placement marker line\n" * 20), encoding="utf-8")
+            proc = subprocess.run(["open", "-a", "TextEdit", str(doc)],
+                                  capture_output=True, text=True, timeout=30)
+            print(f"open -a TextEdit rc={proc.returncode} "
+                  f"stderr={proc.stderr.strip()!r}")
+            assert proc.returncode == 0, f"open failed rc={proc.returncode}"
+            deadline = time.monotonic() + 20.0
+            while time.monotonic() < deadline and pid is None:
+                pid = find_textedit_pid()
+                if pid is None:
+                    time.sleep(0.5)
+            assert pid, "TextEdit pid not found (NSWorkspace/pgrep/window list)"
+
+            # The AX window can lag the process; retry the move.
+            moved = None
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                try:
+                    moved = move_window_to_display(
+                        "TextEdit", 100, 100, display_bounds=vd.bounds)
+                    break
+                except RuntimeError:
+                    time.sleep(0.5)
+            assert moved, "move_window_to_display never succeeded"
+            moved_pid, global_pos = moved
+            assert moved_pid == pid, f"moved pid {moved_pid} != {pid}"
+            time.sleep(0.5)  # settle / snap-back window (U5)
+
+            kdl = extract_ui_kdl(vd.bounds)
+            print("--- ui kdl (TextEdit moved) ---\n" + kdl
+                  + "\n--------------")
+            win_line = next(
+                (line for line in kdl.splitlines()
+                 if line.startswith("win ") and f"pid={pid}" in line), None)
+            assert win_line, f"TextEdit pid={pid} not in extracted KDL"
+            props = dict(re.findall(r"(\w+)=(-?\d+)", win_line))
+            assert "wid" in props, f"wid missing from win line: {win_line}"
+            assert abs(int(props["x"]) - 100) <= 10, win_line
+            assert abs(int(props["y"]) - 100) <= 10, win_line
+
+            capture_after = len(base64.b64decode(vd.capture_jpeg_b64()))
+            assert capture_after != capture_before, (
+                f"capture size unchanged: {capture_before} bytes")
+            return (f"pid={pid} global_pos={global_pos} win={win_line.strip()} "
+                    f"capture_bytes {capture_before}->{capture_after}")
+        finally:
+            print(f"textedit cleanup: {terminate_textedit(pid or find_textedit_pid())}")
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    check("textedit_move_to_display", textedit_move)
 
     print("SUMMARY " + json.dumps(
         {name: ok for name, ok, _ in RESULTS}, ensure_ascii=False))

@@ -8,10 +8,11 @@ import Quartz
 from dispatch import DISPATCH_QUEUE_PRIORITY_HIGH, dispatch_get_global_queue
 from kdl_subset import escape_kdl_string
 from Cocoa import (
-    NSView, NSWindow, NSColor, NSScreen,
+    NSView, NSWindow, NSColor, NSScreen, NSWorkspace,
     NSBorderlessWindowMask, NSBackingStoreBuffered, NSScreenSaverWindowLevel,
     NSWindowCollectionBehaviorCanJoinAllSpaces, NSWindowCollectionBehaviorStationary
 )
+import ApplicationServices as _AS
 from ApplicationServices import (
     AXUIElementCreateApplication, AXUIElementCopyAttributeValue, AXValueGetValue,
     kAXValueCGPointType, kAXValueCGSizeType, kAXWindowsAttribute, kAXRoleAttribute,
@@ -20,7 +21,15 @@ from ApplicationServices import (
 )
 
 # プライベートAPI (CGVirtualDisplay) の動的ロード
-_cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+try:
+    _cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+except OSError:  # non-macOS (unit tests stub the rest of the module)
+    _cg = None
+
+# Bounds of the most recently created VirtualDesktop, so
+# move_window_to_display can take display-local coordinates without
+# every caller threading bounds through.
+_last_virtual_bounds: Optional[Tuple[int, int, int, int]] = None
 CGVirtualDisplayDescriptor = objc.lookUpClass("CGVirtualDisplayDescriptor")
 CGVirtualDisplayMode = objc.lookUpClass("CGVirtualDisplayMode")
 CGVirtualDisplaySettings = objc.lookUpClass("CGVirtualDisplaySettings")
@@ -65,6 +74,8 @@ class VirtualDesktop:
             self.bounds = (int(b.origin.x), int(b.origin.y),
                            int(b.size.width), int(b.size.height))
             if self.bounds[2:] == (width, height):
+                global _last_virtual_bounds
+                _last_virtual_bounds = self.bounds
                 break
             if time.monotonic() > deadline:
                 raise RuntimeError(
@@ -175,13 +186,18 @@ def extract_ui_kdl(bounds: Tuple[int, int, int, int], max_depth=12, max_elements
         Quartz.kCGNullWindowID
     )
     pids = {}
+    cg_windows = []  # {pid, wid, bounds, used} for wid matching below
     for w in wins:
         b = w.get("kCGWindowBounds", {})
         wx, wy, ww, wh = int(b.get("X", 0)), int(b.get("Y", 0)), int(b.get("Width", 0)), int(b.get("Height", 0))
         if vx <= wx + ww // 2 < v_right and vy <= wy + wh // 2 < v_bottom and ww > 50 and wh > 50:
             pid = w.get("kCGWindowOwnerPID")
-            if pid and pid not in pids:
-                pids[pid] = w.get("kCGWindowOwnerName", "App")
+            if pid:
+                cg_windows.append({
+                    "pid": pid, "wid": w.get("kCGWindowNumber"),
+                    "bounds": (wx, wy, ww, wh), "used": False})
+                if pid not in pids:
+                    pids[pid] = w.get("kCGWindowOwnerName", "App")
 
     lines = [f'// display: {vw}x{vh}']
     eid = 1
@@ -191,9 +207,27 @@ def extract_ui_kdl(bounds: Tuple[int, int, int, int], max_depth=12, max_elements
             wb = _ax_bounds(ax_win)
             if not wb or not (vx <= wb[0] + wb[2] // 2 < v_right and vy <= wb[1] + wb[3] // 2 < v_bottom):
                 continue
+            # Match this AX window to its CGWindow (same pid, bounds
+            # within a few px) to report wid=kCGWindowNumber, which
+            # Actions.click needs for window-stamped posting. No close
+            # match -> wid omitted (parsed as None), never a guessed
+            # wid: stamping the wrong window is worse than falling
+            # back to AXPress/HID. Each CGWindow matches at most once.
+            wid = None
+            best, best_diff = None, None
+            for cand in cg_windows:
+                if cand["pid"] != pid or cand["used"] or not cand["wid"]:
+                    continue
+                diffs = [abs(a - b) for a, b in zip(wb, cand["bounds"])]
+                if max(diffs) <= 4 and (best_diff is None or sum(diffs) < best_diff):
+                    best, best_diff = cand, sum(diffs)
+            if best is not None:
+                best["used"] = True
+                wid = int(best["wid"])
+            wid_str = f" wid={wid}" if wid is not None else ""
             title = escape_kdl_string(
                 str(_ax_attr(ax_win, kAXTitleAttribute) or app_name)[:30])
-            lines.append(f'win "{title}" pid={pid} x={wb[0]-vx} y={wb[1]-vy} w={wb[2]} h={wb[3]} {{')
+            lines.append(f'win "{title}" pid={pid}{wid_str} x={wb[0]-vx} y={wb[1]-vy} w={wb[2]} h={wb[3]} {{')
 
             queue = [(ax_win, 0)]
             while queue and eid <= max_elements:
@@ -217,3 +251,98 @@ def extract_ui_kdl(bounds: Tuple[int, int, int, int], max_depth=12, max_elements
                     queue.append((c, depth + 1))
             lines.append("}")
     return "\n".join(lines)
+
+
+def _resolve_app_pid(pid_or_app_name) -> int:
+    """pid int / numeric string passes through; an app name resolves
+    via NSWorkspace running applications (localized name or bundle id,
+    exact or bundle-id suffix, case-insensitive), falling back to the
+    CGWindowList owner name -- NSWorkspace can be a stale snapshot in
+    a process without a running run loop (U5, CI run 51037863556)."""
+    if isinstance(pid_or_app_name, int):
+        return pid_or_app_name
+    name = str(pid_or_app_name).strip()
+    if name.isdigit():
+        return int(name)
+    wanted = name.lower()
+    try:
+        for running in NSWorkspace.sharedWorkspace().runningApplications():
+            localized = str(running.localizedName() or "").lower()
+            bundle = str(running.bundleIdentifier() or "").lower()
+            if wanted in (localized, bundle) or bundle.endswith("." + wanted):
+                return int(running.processIdentifier())
+    except Exception:
+        pass  # fall through to the live window list
+    wins = Quartz.CGWindowListCopyWindowInfo(
+        Quartz.kCGWindowListOptionAll, Quartz.kCGNullWindowID) or []
+    for w in wins:
+        if str(w.get("kCGWindowOwnerName") or "").lower() == wanted:
+            return int(w["kCGWindowOwnerPID"])
+    raise ValueError(f"no running application named {pid_or_app_name!r}")
+
+
+def _make_ax_point_value(x, y):
+    """AXValueCreate(kAXValueCGPointType, ...) with the argument-shape
+    defensiveness proven in U5 (CGPoint first, plain tuple second)."""
+    create = getattr(_AS, "AXValueCreate", None)
+    if create is None:
+        raise RuntimeError("AXValueCreate not exposed by ApplicationServices")
+    last_err = None
+    for arg in (Quartz.CGPointMake(x, y), (float(x), float(y))):
+        try:
+            val = create(kAXValueCGPointType, arg)
+        except Exception as e:  # noqa: BLE001 - try next arg shape
+            last_err = e
+            continue
+        if isinstance(val, tuple):
+            val = next((v for v in val if not isinstance(v, (bool, int))), None)
+        if val is not None:
+            return val
+        last_err = RuntimeError("AXValueCreate returned None")
+    raise RuntimeError(f"AXValueCreate(point) failed: {last_err}")
+
+
+def move_window_to_display(pid_or_app_name, x: int, y: int,
+                           display_bounds: Optional[Tuple[int, int, int, int]] = None):
+    """Move a real app's window onto the virtual display.
+
+    (x, y) are display-local; the global AX position is
+    display origin + (x, y). display_bounds defaults to the most
+    recently created VirtualDesktop's bounds. Mechanism is the U5
+    proven route: AXUIElementSetAttributeValue(kAXPositionAttribute)
+    on the app's largest AX window, which placed TextEdit exactly
+    with no snap-back. Returns (pid, (global_x, global_y)) as
+    requested; callers verify placement via extract_ui_kdl/capture,
+    since the set itself is not proof the window stayed.
+    Raises ValueError for an unknown app name and RuntimeError when
+    there is no display to move onto, no AX window, or the AX set
+    returns an error."""
+    bounds = display_bounds if display_bounds is not None else _last_virtual_bounds
+    if bounds is None:
+        raise RuntimeError(
+            "move_window_to_display: no display_bounds given and no "
+            "VirtualDesktop has been created in this process")
+    pid = _resolve_app_pid(pid_or_app_name)
+    gx, gy = bounds[0] + x, bounds[1] + y
+    app_ref = AXUIElementCreateApplication(pid)
+    ax_wins = _ax_attr(app_ref, kAXWindowsAttribute) or []
+    if not ax_wins:
+        raise RuntimeError(
+            f"move_window_to_display: pid {pid} has no AX windows "
+            "(not running, or Accessibility not trusted)")
+    # Largest window wins (U5 fallback); windows without bounds last.
+    def area(win):
+        b = _ax_bounds(win)
+        return b[2] * b[3] if b else -1
+    ax_win = max(ax_wins, key=area)
+    setter = getattr(_AS, "AXUIElementSetAttributeValue", None)
+    if setter is None:
+        raise RuntimeError(
+            "AXUIElementSetAttributeValue not exposed by ApplicationServices")
+    raw = setter(ax_win, kAXPositionAttribute, _make_ax_point_value(gx, gy))
+    err = raw[0] if isinstance(raw, tuple) and raw else raw
+    if isinstance(err, int) and err != 0:
+        raise RuntimeError(
+            f"move_window_to_display: AX set position for pid {pid} "
+            f"to ({gx}, {gy}) failed with AXError {err}")
+    return pid, (gx, gy)

@@ -1,5 +1,6 @@
 import os
 import time
+import uuid
 import asyncio
 from pathlib import Path
 from typing import Optional
@@ -8,7 +9,7 @@ from actions import Actions, log_kdl, _esc
 from desktop import VirtualDesktop, MultiCursorOverlay, extract_ui_kdl
 
 client = AsyncOpenAI(
-    base_url="https://opencode.ai",
+    base_url="https://opencode.ai/inference/openai/v1",
     api_key=os.environ.get("OPENCODE_API_KEY", "YOUR_KEY")
 )
 MODEL_ID = "muse-ember-1.1"
@@ -20,6 +21,15 @@ class AgentRunner:
         self.messages = []
         self.prefill_task: Optional[asyncio.Task] = None
         self.exec_task: Optional[asyncio.Task] = None
+        # Stable for this runner's lifetime so Console can route the
+        # prefill and execution calls consistently and reuse the prompt
+        # cache between them (see experiments/ember-endpoint/RESULT.md).
+        # The module-level client is shared, so this is sent per call via
+        # extra_headers rather than as a client default header.
+        self.session_id = f"ses_{uuid.uuid4().hex}"
+
+    def _session_headers(self) -> dict:
+        return {"x-opencode-session": self.session_id}
 
     def _build_static_context(self) -> str:
         agents = Path("AGENTS.md").read_text(encoding="utf-8")
@@ -65,7 +75,10 @@ class AgentRunner:
             model=MODEL_ID,
             messages=self.messages,
             reasoning_effort="low",
-            max_tokens=5
+            # Reasoning tokens count against this cap; 5 could truncate
+            # the prefill reply to empty content.
+            max_tokens=64,
+            extra_headers=self._session_headers()
         )
         self.messages.append({"role": "assistant", "content": res.choices[0].message.content or "ok"})
 
@@ -88,7 +101,8 @@ class AgentRunner:
                 model=MODEL_ID,
                 messages=self.messages,
                 reasoning_effort="low",
-                stream=True
+                stream=True,
+                extra_headers=self._session_headers()
             )
             async def exec_line(line: str):
                 pending_lines.append(line)
