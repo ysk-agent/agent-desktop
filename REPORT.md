@@ -314,5 +314,9 @@ Silero VAD＋Moonshine Tiny ja、発話前リングバッファと文脈
   AXPress（route=`axpress-tree`）を刻印より先に試す。Chromium系の
   検出はしない。input/select・不一致・press失敗・同名要素が曖昧
   （最近傍が明確でない）場合は従来順序（刻印→ヒットテスト
-  AXPress→HID）へ落ちる。残件は実ElectronアプリのAX露出有効化の
-  アプリ依存と、バックグラウンド分離の未証明のみ
+  AXPress→HID）へ落ちる。単体41件合格、ネイティブスモークで
+  中心クリック=`axpress-tree`着弾・中心外クリック=刻印着弾を両方
+  確認（[native-verify run 51088637662](https://github.com/ysk-agent/agent-desktop/actions/runs/51088637662)、
+  [e2e-demo run 51088637517](https://github.com/ysk-agent/agent-desktop/actions/runs/51088637517)）。
+  残件は実ElectronアプリのAX露出有効化のアプリ依存と、
+  バックグラウンド分離の未証明のみ
