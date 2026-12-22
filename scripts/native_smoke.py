@@ -67,7 +67,14 @@ def target_app_main(workdir: str, cocoa_x: float, cocoa_y: float) -> None:
     app.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
     handler = Handler.alloc().init()
 
-    window = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
+    class FreeWindow(NSWindow):
+        # NSWindow otherwise constrains the frame onto the primary
+        # screen (observed on CI: requested x=2020, placed at x=900),
+        # which keeps the window off the virtual display entirely.
+        def constrainFrameRect_toScreen_(self, frameRect, screen):
+            return frameRect
+
+    window = FreeWindow.alloc().initWithContentRect_styleMask_backing_defer_(
         Quartz.CGRectMake(cocoa_x, cocoa_y, 400, 300),
         NSWindowStyleMaskTitled, NSBackingStoreBuffered, False)
     window.setTitle_("agent-desktop target")
@@ -76,6 +83,8 @@ def target_app_main(workdir: str, cocoa_x: float, cocoa_y: float) -> None:
     button.setTarget_(handler)
     button.setAction_("clicked:")
     window.contentView().addSubview_(button)
+    window.setFrame_display_(
+        Quartz.CGRectMake(cocoa_x, cocoa_y, 400, 328), True)
     window.orderFrontRegardless()
     app.activateIgnoringOtherApps_(True)
 
