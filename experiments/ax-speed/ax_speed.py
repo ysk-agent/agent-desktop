@@ -173,7 +173,14 @@ def as_str(v):
 
 
 def as_list(v):
-    return list(v) if isinstance(v, (list, tuple)) else []
+    # PyObjC NSArray is not a list/tuple instance; iterate it directly.
+    # NSNull / scalar placeholders raise TypeError -> empty.
+    if v is None or isinstance(v, (str, bytes)):
+        return []
+    try:
+        return list(v)
+    except TypeError:
+        return []
 
 
 def bounds_from(pos, size):
@@ -593,7 +600,12 @@ def main() -> int:
             ]
             base = desktop.extract_ui_kdl(vd.bounds)
             for name, fn in variants[1:]:
-                equivalence.append(diff_report(name, base, fn()))
+                out = fn()
+                print(f"  variant {name}: elements={kdl_elems(out)}",
+                      flush=True)
+                assert kdl_elems(out) >= 10, \
+                    f"variant {name} saw only {kdl_elems(out)} elements"
+                equivalence.append(diff_report(name, base, out))
             rows = bench_interleaved(variants)
             base_med = rows["baseline"]["median"]
             for name, row in rows.items():
