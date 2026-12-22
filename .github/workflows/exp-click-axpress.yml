@@ -1,0 +1,17 @@
+name: exp-click-axpress
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  click-axpress-intel:
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Sync dependencies
+        run: uv sync
+      - name: AXPress click route experiment (U1)
+        run: uv run python experiments/click-axpress/axpress_click.py

@@ -1,0 +1,13 @@
+# Downloaded models must never be committed (see download_models.py).
+models/
+*.tar.bz2
+*.onnx
+*.ort
+
+.venv/
+__pycache__/
+*.pyc
+
+# Local run artifacts
+*.jsonl
+run-report.json

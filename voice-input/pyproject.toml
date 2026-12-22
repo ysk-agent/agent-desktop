@@ -1,0 +1,13 @@
+[project]
+name = "voice-input-producer"
+version = "0.1.0"
+description = "Separate voice-input producer prototype: Silero VAD + Moonshine Tiny ja (sherpa-onnx) emitting voice_start/voice_end JSON lines to agent-desktop core"
+requires-python = ">=3.11"
+dependencies = [
+    "sherpa-onnx",
+    "numpy",
+    "httpx",
+]
+
+[tool.uv]
+package = false

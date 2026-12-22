@@ -1,0 +1,17 @@
+name: exp-type-route
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  type-route-intel:
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Sync dependencies
+        run: uv sync
+      - name: Type-route experiment (postToPid vs HID vs AX value)
+        run: uv run python experiments/type-route/type_route.py

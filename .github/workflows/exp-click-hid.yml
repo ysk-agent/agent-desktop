@@ -1,0 +1,17 @@
+name: exp-click-hid
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  click-hid-intel:
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Sync dependencies
+        run: uv sync
+      - name: HID-tap click cost and contention experiment (U3)
+        run: uv run python experiments/click-hid/click_hid.py

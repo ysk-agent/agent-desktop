@@ -1,0 +1,20 @@
+name: exp-window-placement
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  window-placement-intel:
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Sync dependencies
+        run: uv sync
+      # No unit-test step: this workflow's signal is whether the
+      # experiment ran; a placement failure is a valid result and the
+      # script exits non-zero only if virtual-display creation fails.
+      - name: U5 real-app window placement (TextEdit onto virtual display)
+        run: uv run python experiments/window-placement/window_placement.py

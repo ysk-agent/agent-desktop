@@ -1,0 +1,17 @@
+name: exp-click-skylight
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  skylight-intel:
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Sync dependencies
+        run: uv sync
+      - name: SkyLight targeted event posting experiment (U2)
+        run: uv run python experiments/click-skylight/skylight_click.py

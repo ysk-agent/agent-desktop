@@ -1,0 +1,17 @@
+name: exp-perf
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  perf-intel:
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Sync dependencies
+        run: uv sync
+      - name: Capture/extract performance experiment (U6)
+        run: uv run python experiments/perf/perf_bench.py
