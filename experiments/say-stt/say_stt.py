@@ -1,6 +1,6 @@
 """say -> STT accuracy experiment (macOS Intel CI).
 
-Synthesizes 20 short Japanese desktop commands (samples.json) with the
+Synthesizes 22 short Japanese samples (20 desktop commands plus the proper-noun checks Mokaの今の気分 / モカの今の気分) (samples.json) with the
 macOS `say` command, converts to 16 kHz mono WAV with afconvert, and runs
 each through the existing voice-input producer path (Silero VAD +
 Moonshine Tiny ja via voice-input/producer.py functions, unmodified):
@@ -21,7 +21,7 @@ true onset. Decode time is the Moonshine decode wall time per sample.
 
 Noise conditions (approximations, generated locally with numpy - no
 external noise dataset): the primary voice at 210 wpm is mixed at
-SNR 20/10/0 dB with (1) pink noise (room/fan-like), all 20 commands;
+SNR 20/10/0 dB with (1) pink noise (room/fan-like), all 22 samples;
 (2) low-frequency rumble + 50 Hz hum (appliance/AC), (3) intermittent
 keyboard-click transients, (4) babble-like mix (multiple `say` voices
 reading unrelated text at offsets) - profiles 2-4 on a 5-command
@@ -405,7 +405,7 @@ def main() -> int:
     # --- Synthetic environment-noise conditions (approximations) ---
     babble_tracks = make_babble_tracks(ordered, audio_dir)
     profiles = {
-        "pink": (lambda n, rng: noise_pink(n, rng), None),  # all 20
+        "pink": (lambda n, rng: noise_pink(n, rng), None),  # all samples
         "rumble_hum": (lambda n, rng: noise_rumble_hum(n, rng),
                        NOISE_SUBSET_IDS),
         "keyboard": (lambda n, rng: noise_keyboard(n, rng),

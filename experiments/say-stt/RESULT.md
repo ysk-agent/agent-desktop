@@ -5,7 +5,7 @@ Status: **PENDING CI** — filled from the exp-say-stt run log.
 ## Question
 
 How accurately does Moonshine Tiny ja (through the voice-input producer
-path: Silero VAD + 0.2 s decode padding) transcribe 20 short Japanese
+path: Silero VAD + 0.2 s decode padding) transcribe 22 short Japanese
 desktop commands (`samples.json`, including app names Safari / TextEdit /
 Finder), when the speech is synthesized by macOS `say` on the Intel CI
 runner? Exact-match count, character error rate, voice_start lag, and
@@ -15,7 +15,7 @@ voices (Kyoko / Otoya if present).
 Noise conditions: synthetic environment-noise profiles (approximations,
 generated locally with numpy, no external dataset) mixed at
 SNR 20/10/0 dB into the primary voice at 210 wpm — (1) pink noise
-(room/fan-like) on all 20 commands; (2) low-frequency rumble + 50 Hz
+(room/fan-like) on all 22 samples; (2) low-frequency rumble + 50 Hz
 hum (appliance/AC), (3) intermittent keyboard-click transients,
 (4) babble-like mix (multiple `say` voices reading unrelated text at
 offsets) on a 5-command subset. Noise runs pad 1.0 s of noise-only
