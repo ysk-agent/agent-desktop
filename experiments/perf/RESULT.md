@@ -1,9 +1,8 @@
 # U6. Capture/extract performance budget — RESULT
 
-Status: **PENDING CI** — script and workflow written, no run yet.
-Fill the table below from the `exp-perf` workflow log (the script
-prints the same table with the same row labels, plus `CLAIM_15MS`,
-`SUSTAINED_FPS`, and a `SUMMARY` JSON line).
+Status: **MEASURED** — run https://github.com/ysk-agent/agent-desktop/actions/runs/51037863740 (macos-15-intel, macOS 15.8.3), all blocks PASS, n=50 (TextEdit n=30).
+
+Measured medians: capture empty 42.37ms (19,555 B), extract empty 2.93ms; with 20-control target capture 45.65ms (51,196 B), extract 45.65ms; quality sweep q0.4 32.95ms/37,653B, q0.65 36.07ms/51,207B, q0.85 33.41ms/63,366B (latency flat, size scales - lower quality is free); prefill prep sequential median 87.23ms p95 443.92ms, concurrent 54.67ms p95 173.48ms - the ~15ms claim does NOT hold on Intel CI (5.8x sequential, 3.6x concurrent); sustained capture 31.4 FPS over 5s (1.61 MB/s); TextEdit extract median 62.36ms (13 elements, primary display). Caveat: Intel CI absolute values will differ on M1; p95 tails are large, so prefill overlap with speech matters more than the median.
 
 - Script: `experiments/perf/perf_bench.py`
 - Workflow: `.github/workflows/exp-perf.yml`

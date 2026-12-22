@@ -1,8 +1,8 @@
 # U5: Real-app window placement (TextEdit onto the virtual display)
 
-Status: **PENDING CI** — script and workflow written, not yet run on a
-Mac. No result below is measured yet; the table is to be filled from the
-first `exp-window-placement` run on `macos-15-intel`.
+Status: **MEASURED** — runs https://github.com/ysk-agent/agent-desktop/actions/runs/51037863556 (setup failure: TextEdit pid detection via stale NSWorkspace snapshot; fixed with pgrep/window-list fallback) and https://github.com/ysk-agent/agent-desktop/actions/runs/51038351970 (macos-15-intel, macOS 15.8.3).
+
+Measured: AX set kAXPositionAttribute moved TextEdit from (213,75,661,433) to exactly (2020,100) on the virtual display, no snap-back at +0.2s/+1.0s; AX size+position (800x600) also exact; AX incremental stepping and AppleScript System Events also placed it. AppleScript TextEdit `set bounds` timed out (Automation permission). After placement, extract_ui_kdl saw the TextEdit window with elements, and capture changed from 19,509 to 62,842 bytes. Interpretation: real apps can be placed with plain AX position setting; I3 helper is straightforward.
 
 ## Question
 

@@ -1,9 +1,8 @@
 # U1: AXPress click route
 
-Status: **PENDING CI** — script and workflow are written; no measured
-results yet. The coordinator fills in the checks table from the
-`exp-click-axpress` workflow run (macos-15-intel) after pushing all
-Wave 1 units together.
+Status: **MEASURED** — run https://github.com/ysk-agent/agent-desktop/actions/runs/51037863601 (macos-15-intel, macOS 15.8.3), SUMMARY 13/15.
+
+Measured: AXPress landed (err=0, cursor unmoved at (10,10)) for push button, checkbox (state 0->1), link-style button, true AXLink in NSTextView, tab (AXRadioButton TabB), popup AXShowMenu + AXPress on menu items PopB then PopC. Failures: `parent_takes_frontmost` (target stayed frontmost, so presses were NOT background-isolated - background delivery remains unproven by this run) and segmented control (exposed only as AXRadioGroup with no SegB child and no actions; AXPress err=-25206). Interpretation: AXPress is a viable primary route for standard controls; segmented controls need the stamped-event or HID route; a background-isolated retest is still owed.
 
 ## Question
 

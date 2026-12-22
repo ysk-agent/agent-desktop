@@ -1,8 +1,8 @@
 # U2. SkyLight targeted event posting
 
-Status: **PENDING CI** — script and workflow written, not yet run.
-Runner: `macos-15-intel` via `.github/workflows/exp-click-skylight.yml`.
-Script: `experiments/click-skylight/skylight_click.py`.
+Status: **MEASURED** — run https://github.com/ysk-agent/agent-desktop/actions/runs/51037863864 (macos-15-intel, macOS 15.8.3).
+
+Measured: plain targeted posting failed on every transport (CGEventPostToPid, CGEventPostToPSN, SLEventPostToPid, SLEventPostToPSN - replicating the known FAIL), but **stamped** events landed with cursor unmoved on every transport, including plain public CGEventPostToPid. Stamping = integer fields 40=pid, 51=window id, 58=1, 91/92=window id, plus CGEventSetWindowLocation(window-local point). Focus/make-key records were not needed. Speculative SLPS record click failed. Symbols SLEventPostToPid / SLPSPostEventRecordTo / CGEventPostToPSN all exist on macOS 15 Intel. Interpretation: the missing piece was window addressing, not transport - a true background generic click exists via public API + undocumented event fields; no SkyLight private call is required. Field semantics are undocumented and may vary by macOS version; Chromium/Electron delivery untested.
 
 ## Question
 

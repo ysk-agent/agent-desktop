@@ -1,8 +1,8 @@
 # U3: HID-tap click cost and contention
 
-Status: **PENDING CI** — experiment written, not yet run. No numbers
-below are measured yet; the table is to be filled from the first
-`exp-click-hid` workflow run on `macos-15-intel`.
+Status: **MEASURED** — run https://github.com/ysk-agent/agent-desktop/actions/runs/51037863681 (macos-15-intel, macOS 15.8.3), all 18 checks PASS.
+
+Measured: no-warp HID probe landed 10/10 with cursor left at origin (synthetic event location alone suffices for NSButton - displacement zero by construction). Tight warp variant: posting median 1.772ms p95 3.527ms, landing median 5.097ms p95 8.051ms, displacement window = posting time, restore error 0.00px over 60 clicks, confirmed throughput 174.3 clicks/s, fire-and-forget alternating 40/40 at 137.1 clicks/s. Contention: warp-away between down/up still landed on A in 10/10 (button tracking), but an interleaved second-agent click between down/up made BOTH clicks miss in 10/10 - HID clicks must be serialized with a lock. Interpretation: HID fallback is cheap (~2ms cursor displacement, or zero with no-warp) but not concurrency-safe.
 
 ## Question
 

@@ -1,8 +1,8 @@
 # U4. Keyboard/type route — RESULT
 
-Status: **PENDING CI** (script and workflow written, not yet run).
-Runner: `macos-15-intel`, workflow `.github/workflows/exp-type-route.yml`,
-script `experiments/type-route/type_route.py`.
+Status: **MEASURED** — run https://github.com/ysk-agent/agent-desktop/actions/runs/51037863719 (macos-15-intel, macOS 15.8.3), 17/17 checks PASS.
+
+Measured: keyboard CGEventPostToPid works unlike mouse - unicode ASCII, Japanese, down+up variant, and Return keycode 36 all landed exactly, including while the target app was NOT active/key (true background typing). AX set-value also worked focused and unfocused (text view and text field). HID typing went to the frontmost dummy app when target was background, as expected. Interpretation: Actions.type route stands as-is; no change needed. Non-BMP text remains untested (len() vs UTF-16 units).
 
 ## Question
 
