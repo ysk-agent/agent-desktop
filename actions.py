@@ -43,7 +43,13 @@ class Actions:
         return self.window_rects[0][0] if self.window_rects else self.last_pid
 
     async def click(self, x: int, y: int):
-        """指定座標(1280x800内)をバックグラウンドクリック"""
+        """指定座標(1280x800内)をバックグラウンドクリック
+
+        Verified 2026-12-22 on macos-15-intel CI: CGEventPostToPid mouse
+        events do NOT reach an NSButton (with or without clickState),
+        while HID-tap posting does. See REPORT.md; the click route
+        (AXPress vs HID tap vs SkyLight) is an open design decision.
+        """
         pid = self._resolve_pid(x, y)
         self.last_pid = pid
         if self.overlay:

@@ -83,11 +83,56 @@ Quartz、OpenAIクライアント、`desktop.py` をモジュール境界でス�
 
 ### 結果
 
-<!-- CI完了後にここへ結果表と実行URLを記入する -->
-実行中。完了次第、この節を更新します。
+最終実行: https://github.com/ysk-agent/agent-desktop/actions/runs/51036345358
+（macOS 15.8.3 / x86_64、ジョブ自体は約30秒、全項目PASS）
+
+| 項目 | 結果 | 詳細 |
+|---|---|---|
+| アクセシビリティ信頼 | PASS | `AXIsProcessTrusted=True`（CIランナーは最初から許可済み） |
+| 画面収録アクセス | PASS | `CGPreflightScreenCaptureAccess=True` |
+| 仮想ディスプレイ | PASS | bounds=(1920, 0, 1280, 800)、active/online |
+| JPEGキャプチャ | PASS | 19,514 bytes（実画面の画像） |
+| オーバーレイ | PASS | ウィンドウ可視、カーソル生成 |
+| AX抽出 | PASS | 対象アプリ起動中は `win "agent-desktop target" ... { btn "PressMe" id=1 x=300 y=249 }` を取得 |
+| 実クリック到達 | PASS（ただし経路に注意） | 下記参照 |
+
+#### 途中で見つけて直した欠陥
+
+1. **仮想ディスプレイが1×1になる**（初回実行）。
+   原因は、descriptorのqueue未設定と、表示モードのリフレッシュレート
+   5Hz（キャプチャ頻度と混同していた。5Hzは有効な表示モードではない）。
+   `dispatch_get_global_queue` を設定し、モードは60Hzとし、
+   `applySettings` の戻り値確認とboundsのポーリング＋不一致時の例外化を
+   入れたところ、1280×800で生成できるようになりました。
+   低FPSキャプチャは呼び出し側のペーシングで実現します。
+2. **対象ウィンドウが仮想ディスプレイに置けない**（検証側の問題）。
+   `NSWindow` がフレームを主画面内に制約し、x=2020指定がx=900に
+   寄せられていました。`constrainFrameRect:toScreen:` のオーバーライドで
+   仮想ディスプレイ上に配置でき、AX抽出も対象を捉えるようになりました。
+   実アプリのウィンドウを仮想ディスプレイへ移す際にも同じ制約が
+   関係する可能性があります。
+
+#### 重要な未解決事項: CGEventPostToPidのクリックが届かない
+
+対象ボタンへのクリックを3経路で試した結果です。
+
+| 経路 | 到達 |
+|---|---|
+| `Actions.click`（`CGEventPostToPid`） | × |
+| `CGEventPostToPid`＋clickState＋mouse-move先行 | × |
+| HIDタップ（実カーソルをワープして投稿、後で復元） | ○ |
+
+つまり「実カーソルを動かさず、対象プロセスへ直接投稿して
+バックグラウンドクリックする」という中核の前提は、少なくとも
+macOS 15 / Intel / NSButtonでは成立しませんでした。
+代替候補は、ボタン等に対するAXアクション（`AXPress`）の実行
+（カーソル不要で真にバックグラウンド）、汎用クリックはHIDタップ＋
+ワープ復元（ただし実カーソルと競合し、複数エージェント同時操作とは
+相性が悪い）、あるいはSkyLight系プライベートAPIの調査です。
+この選択が次の設計判断になります。
 
 ## 未決・残件
 
 - 音声入力生産者の選択（sherpa-onnx Moonshine Tiny ja／Freefallアダプタ／その他）
-- CIで権限に引っかかる項目がある場合、実機（M1）での確認範囲の切り分け
+- クリック経路の選択（AXPress／HIDタップ＋ワープ／SkyLight調査）。上記参照
 - `OPENCODE_API_KEY` を使ったEmber実接続の確認（未実施）
