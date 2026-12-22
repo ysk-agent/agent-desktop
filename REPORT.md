@@ -13,7 +13,8 @@
 |---|---|
 | `AGENTS.md` | エージェント向け最小ガイド。スキーマは `actions.py` を参照 |
 | `actions.py` | `class Actions` がスキーマ兼エグゼキューター。KDL 1行を `getattr` で動的ディスパッチし、型キャストして `CGEventPostToPid` でバックグラウンド実行 |
-| `desktop.py` | `CGVirtualDisplay` 1280×800（5Hz）＋透明マルチカーソルオーバーレイ＋`AXUIElement` → ネストKDL抽出＋JPEGスクショ |
+| `kdl_subset.py` | KDLサブセット文法のパーサとエスケープ（後述） |
+| `desktop.py` | `CGVirtualDisplay` 1280×800@60Hz（キャプチャは低FPSにペーシング）＋透明マルチカーソルオーバーレイ＋`AXUIElement` → ネストKDL抽出＋JPEGスクショ |
 | `bridge.py` | Muse Ember 1.1 投機的プリフィル（発話開始でスクショ＋UI KDL＋memory/logsを送り `ok` でKVキャッシュを温める）、SSEストリーム実行、`expect` 未達時の自動リトライ、音声割り込み時に `interrupt { dropped ... }` を `logs/events.kdl` へ記録 |
 | `input_server.py` | 音声入力の境界。JSON Linesイベントを受けるサーバー（音声依存なし） |
 | `voice_client.py` | 音声入力生産者向けの依存なし参照クライアント |
@@ -22,10 +23,10 @@
 | `tests/test_core.py` | ロジック単体テスト（ネイティブ層スタブ） |
 | `scripts/native_smoke.py` | macOSネイティブ層スモーク検証 |
 
-元のコードからの変更は2点のみです。`bridge.py` に欠けていた
-`Optional` のimport追加と、ファイル未クローズ警告の修正です。
 依存関係は `pyproject.toml` に記録し、uvで扱います
-（pyobjc系はdarwin限定マーカー付き）。
+（pyobjc系はdarwin限定マーカー付き）。元のコードからの変更は、
+検証で見つかった欠陥の修正（仮想ディスプレイ1×1、KDLの静かな誤解釈、
+`bridge.py` のimport欠落とファイル未クローズ）が中心です。
 
 ## 音声入力の分離（決定事項）
 
@@ -51,7 +52,8 @@ sherpa-onnxはモデルではなくランタイムで、Moonshine Tiny ja
 
 ## ロジック検証（VM上で実施済み）
 
-`tests/test_core.py` 8件、全件合格（約0.9秒）。
+`tests/test_core.py` 13件、全件合格（約1.2秒）。Intel CIでも同じ13件と
+ネイティブスモーク全項目PASSを確認済みです。
 
 ```bash
 uv run --no-project python -m unittest discover -s tests -v
@@ -170,6 +172,29 @@ macOS 15 / Intel / NSButtonでは成立しませんでした。
 Wave 2のクリック経路は「AXPress（標準コントロール）＋刻印付き
 `CGEventPostToPid`（汎用）＋HID（最終手段、直列化必須）」の三段構えが
 実測に裏付けられました。
+
+## KDLサブセットの明文化と落とし穴修正
+
+扱っているのはKDL仕様そのものではなく、意図的なサブセットです。
+文法は `AGENTS.md`（LLM向け）と `kdl_subset.py`（実装）に明文化しました。
+
+- 1行1ノード。セミコロン区切りで複数ノード可
+  （`click 100 200; wait ms=200`）
+- 位置引数と `name=value` プロパティ。値はクォート文字列
+  （エスケープ対応）、数値、ブーリアン `true`/`false`
+  （`#true`/`#false` も可）
+- `//` コメント（行頭・空白の後）
+- 子ブロックはアクション行に書かない。UI KDLの `{ ... }` は
+  画面記述の読み取り専用構造
+- 未知コマンドは `status="ignored"`、未知プロパティ・余分な値・
+  不正なブーリアン/数値は `status="error: ..."` として
+  `events.kdl` に記録し、実行しない。静かな再解釈はしない
+
+修正前は `enter=#true` が静かにfalseになる、セミコロン区切りが
+エラーになる、未知コマンドが `done` と記録される、生成側エスケープが
+`"`→`'` 置換の簡易処理、といった落とし穴がありました。
+ウィンドウタイトルに `x=999` 等が含まれてもジオメトリを誤読しない
+ことも含め、テストで固定しています。
 
 ## 未決・残件
 
