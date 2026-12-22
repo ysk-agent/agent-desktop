@@ -34,7 +34,15 @@ its own recorded command set.
 ## Method
 
 - Runner `macos-15-intel`; voices listed with `say -v '?'`, Japanese
-  (`ja_*`) voices recorded verbatim.
+  (`ja_*`) voices recorded verbatim. All Japanese voice variants are
+  also enumerated with full identifiers and quality tier
+  (compact/enhanced/premium-neural) via `probe_voices.swift`
+  (AVSpeechSynthesisVoice + NSSpeechSynthesizer). Accuracy is reported
+  per voice tier, never pooled. Premium/neural voices normally require
+  a Settings download; no GUI download is attempted on the runner, so
+  if only compact voices are present that is stated explicitly and the
+  results are a pessimistic bound relative to neural-voice speech (the
+  M1 real machine likely has better voices installed).
 - Each command: `say -v <voice> -r <rate> -o file.aiff`, then
   `afconvert -f WAVE -d LEI16@16000 -c 1` to 16 kHz mono WAV.
 - STT via unmodified `voice-input/producer.py` functions

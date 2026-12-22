@@ -75,6 +75,48 @@ def list_japanese_voices() -> tuple[list[str], list[str]]:
     return lines, ja
 
 
+def probe_voice_tiers() -> list[dict]:
+    """Full Japanese voice identifiers + quality tier via Swift probe.
+
+    AVSpeechSynthesisVoice.quality: 1=default (compact), 2=enhanced,
+    3=premium (neural). Returns [] if the Swift probe cannot run.
+    """
+    try:
+        out = subprocess.run(
+            ["swift", str(HERE / "probe_voices.swift")],
+            capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(f"voice probe failed to launch: {e}")
+        return []
+    print(out.stdout, end="")
+    if out.returncode != 0:
+        print(f"voice probe exit={out.returncode} stderr={out.stderr[:500]}")
+        return []
+    tiers = {1: "compact", 2: "enhanced", 3: "premium"}
+    voices = []
+    for ln in out.stdout.splitlines():
+        m = re.match(r"AVVOICE id=(\S+) name=(.+?) lang=(\S+) quality=(\d+)",
+                     ln)
+        if m:
+            voices.append({"identifier": m.group(1), "name": m.group(2),
+                           "language": m.group(3),
+                           "quality": int(m.group(4)),
+                           "tier": tiers.get(int(m.group(4)), "unknown")})
+    return voices
+
+
+def tier_of(voice_name: str, probed: list[dict]) -> str:
+    lowered = voice_name.lower()
+    if "premium" in lowered or "siri" in lowered:
+        return "premium"
+    if "enhanced" in lowered:
+        return "enhanced"
+    for v in probed:
+        if v["name"] == voice_name:
+            return v["tier"]
+    return "compact"
+
+
 def synthesize(voice: str, rate: int, text: str, dest_wav: Path) -> None:
     aiff = dest_wav.with_suffix(".aiff")
     subprocess.run(["say", "-v", voice, "-r", str(rate), "-o", str(aiff),
@@ -292,10 +334,16 @@ def main() -> int:
     ordered = [v for v in PREFERRED_VOICES if v in ja_voices]
     ordered += [v for v in ja_voices if v not in ordered]
     primary = ordered[0]
-    secondary = ordered[1] if len(ordered) > 1 else None
+    probed = probe_voice_tiers()
+    print(f"probed Japanese voices (identifier/tier): {probed}")
+    tiers_present = sorted({v["tier"] for v in probed}
+                           | {tier_of(v, probed) for v in ordered})
+    print(f"voice tiers present on runner: {tiers_present}")
+    # Primary voice at 3 rates; every other Japanese voice (each distinct
+    # tier included) at the secondary rate. Results are reported per
+    # voice/tier, never pooled.
     conditions = [(primary, r) for r in RATES]
-    if secondary:
-        conditions.append((secondary, SECONDARY_RATE))
+    conditions += [(v, SECONDARY_RATE) for v in ordered[1:]]
     print(f"conditions: {conditions}")
 
     audio_dir = HERE / "audio"
@@ -303,7 +351,8 @@ def main() -> int:
     recognizer = producer.create_recognizer(producer.DEFAULT_MODEL_DIR,
                                             num_threads=2)
 
-    results = {"japanese_voices": ja_voices, "conditions": []}
+    results = {"japanese_voices": ja_voices, "probed_voices": probed,
+               "tiers_present": tiers_present, "conditions": []}
     for voice, rate in conditions:
         rows = []
         for s in samples:
@@ -336,7 +385,8 @@ def main() -> int:
                 if r["voice_start_lag_s"] is not None]
         decodes = [r["decode_ms"] for r in rows]
         summary = {
-            "voice": voice, "rate": rate, "exact": exact, "n": len(rows),
+            "voice": voice, "tier": tier_of(voice, probed),
+            "rate": rate, "exact": exact, "n": len(rows),
             "micro_cer": round(micro_cer, 4),
             "lag_median_s": round(statistics.median(lags), 3) if lags else None,
             "lag_max_s": max(lags) if lags else None,
@@ -345,7 +395,8 @@ def main() -> int:
             "rows": rows,
         }
         results["conditions"].append(summary)
-        print(f"SUMMARY voice={voice} rate={rate} exact={exact}/{len(rows)} "
+        print(f"SUMMARY voice={voice} tier={summary['tier']} rate={rate} "
+              f"exact={exact}/{len(rows)} "
               f"micro_cer={summary['micro_cer']} "
               f"lag_median={summary['lag_median_s']}s lag_max={summary['lag_max_s']}s "
               f"decode_median={summary['decode_median_ms']}ms "
