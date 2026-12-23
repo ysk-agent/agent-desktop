@@ -298,10 +298,9 @@ Silero VAD＋Moonshine Tiny ja、発話前リングバッファと文脈
   依然として必要
 - Ember実キー接続（I5/F2）は見送り中
 - NVIDIA APIキー（無料枠、毎分約40リクエスト・回数上限なし）:
-  2026-12-23にMacから収集してVMへ保存する指示が出たが、Macへ接続
-  できず未完了。保存先 `~/.config/nvidia-keys/`（700）用意済み。
-  先頭に `#` が付いたものと `# invalid` 付きのものは使用不可なので
-  収集対象から除外する
+  2026-12-23にMacから収集完了。有効キー14件（`#` 先頭行と
+  `# invalid` 付き25件を除外）をVMの `~/.config/nvidia-keys/keys.txt`
+  （700/600）に保存。値は記録しない
 - Chromium/Electron到達は測定済み（experiments/chromium-click、
   [run 51057362984](https://github.com/ysk-agent/agent-desktop/actions/runs/51057362984)）:
   プライマリ表示では刻印・AXPress・HIDとも5/5着弾するが、仮想
