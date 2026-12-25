@@ -322,3 +322,15 @@ Silero VAD＋Moonshine Tiny ja、発話前リングバッファと文脈
   [e2e-demo run 51088637517](https://github.com/ysk-agent/agent-desktop/actions/runs/51088637517)）。
   残件は実ElectronアプリのAX露出有効化のアプリ依存と、
   バックグラウンド分離の未証明のみ
+
+## 参考
+
+- niw/MobileAutomation（2026-12-26、参考程度）: iOS向け。
+  Raspberry Pi Pico（RP2040）がUSB MIDI＋HID複合デバイスとして
+  振る舞い、ホストはMIDIメッセージで命令し、ボードがHID
+  キーボード／マウス／点字として注入する。画面状態の読み取りは
+  VoiceOverの点字ディスプレイ更新をMIDI経由で受け取る形で、
+  追加権限なしに構造化された画面状態が得られる。エージェント側は
+  ScreenCaptureKit＋LLMで目標駆動。agent-desktopとの対比では、
+  点字ストリームがAX KDLに相当する構造化状態チャネルであり、
+  ハードウェアHID経路は座標写像の問題を原理的に回避する
